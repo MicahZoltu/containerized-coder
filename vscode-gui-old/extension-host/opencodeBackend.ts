@@ -1,5 +1,8 @@
 import { spawn, ChildProcess } from "child_process"
 import { randomInt } from "crypto"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
 import { log, logError, getOutputChannel } from "./logger"
 import type { Operation } from "./types/operations"
 import type {
@@ -17,6 +20,7 @@ import type {
 	PermissionReply,
 } from "./types/backend"
 import { partToOperation, updateOperationFromPart, createErrorOperation } from "./operationMapper"
+import { InFlightPartTracker, inFlightPartDisplayText } from "./inFlightPartTracker"
 
 export interface SessionTokens {
 	input: number
@@ -48,8 +52,106 @@ interface PromptAsyncBody {
 	model?: { providerID: string; modelID: string }
 }
 
+interface ServerLockfile {
+	port: number
+	pid: number
+}
+
+// The lockfile lives alongside opencode's own state dir so a reloaded
+// extension host can rediscover a server it spawned on a previous run.
+function getServerLockfilePath(): string {
+	const stateDir = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state")
+	return path.join(stateDir, "opencode", "gui-server.json")
+}
+
+function readServerLockfile(): ServerLockfile | null {
+	try {
+		const content = fs.readFileSync(getServerLockfilePath(), "utf8")
+		const data = JSON.parse(content) as Partial<ServerLockfile>
+		if (typeof data.port === "number" && typeof data.pid === "number") {
+			return { port: data.port, pid: data.pid }
+		}
+	} catch {
+		// Missing or unreadable lockfile
+	}
+	return null
+}
+
+function writeServerLockfile(port: number, pid: number): void {
+	try {
+		const filePath = getServerLockfilePath()
+		fs.mkdirSync(path.dirname(filePath), { recursive: true })
+		fs.writeFileSync(filePath, JSON.stringify({ port, pid }, null, 2), { mode: 0o600 })
+	} catch (err) {
+		logError("Failed to write server lockfile", err)
+	}
+}
+
+function removeServerLockfile(): void {
+	try {
+		fs.unlinkSync(getServerLockfilePath())
+	} catch {
+		// Lockfile already gone
+	}
+}
+
+function isPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0)
+		return true
+	} catch {
+		return false
+	}
+}
+
+async function healthcheckPort(port: number): Promise<boolean> {
+	try {
+		const res = await fetch(`http://localhost:${port}/global/health`, {
+			signal: AbortSignal.timeout(2000),
+		})
+		return res.ok
+	} catch {
+		return false
+	}
+}
+
+// Scans /proc for a running `opencode serve --port N` process we can adopt
+// when the lockfile is missing or stale. Linux-only; returns null elsewhere.
+async function discoverRunningServer(): Promise<ServerLockfile | null> {
+	let entries: string[]
+	try {
+		entries = await fs.promises.readdir("/proc")
+	} catch {
+		return null
+	}
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue
+		const pid = parseInt(entry, 10)
+		if (pid === process.pid) continue
+		try {
+			const cmdline = await fs.promises.readFile(`/proc/${pid}/cmdline`, "utf8")
+			const args = cmdline.split("\0")
+			const serveIdx = args.indexOf("serve")
+			if (serveIdx === -1) continue
+			const binary = args.slice(0, serveIdx).pop()
+			if (!binary || !path.basename(binary).startsWith("opencode")) continue
+			const portIdx = args.indexOf("--port")
+			if (portIdx === -1 || portIdx + 1 >= args.length) continue
+			const port = parseInt(args[portIdx + 1], 10)
+			if (Number.isNaN(port) || port <= 0) continue
+			if (await healthcheckPort(port)) {
+				return { port, pid }
+			}
+		} catch {
+			// Process exited or no permission
+		}
+	}
+	return null
+}
+
 export class OpencodeBackend {
 	private process: ChildProcess | null = null
+	private pid: number | null = null
 	private port: number | null = null
 	private ready = false
 	private abortController: AbortController | null = null
@@ -67,29 +169,68 @@ export class OpencodeBackend {
 	private onGlobalSessionStatusCallbacks: Set<(sessionId: string, status: SessionStatus) => void> = new Set()
 	private onMessageInfoCallbacks: Map<string, (info: MessageInfo) => void> = new Map()
 	private onTodoCallbacks: Map<string, (todos: TodoItem[]) => void> = new Map()
+	private inFlightParts: InFlightPartTracker = new InFlightPartTracker()
 
-	constructor(private readonly opencodePath: string = "opencode") {}
+	constructor(private readonly opencodePath: string = "opencode") {
+		this.inFlightParts.onOrphanPart = (sessionID, messageID, partID) => {
+			this.resolveOrphanPart(sessionID, messageID, partID)
+		}
+	}
+
+	/**
+	 * A delta arrived for a part the tracker never saw start (e.g. the SSE
+	 * stream connected while the part was already mid-stream). Earlier deltas
+	 * are unrecoverable, but the part itself is persisted on the server, so its
+	 * type can be resolved from session history.
+	 */
+	private async resolveOrphanPart(sessionID: string, messageID: string, partID: string): Promise<void> {
+		try {
+			const messages = await this.loadSessionHistory(sessionID)
+			const message = messages.find((m) => m.info.id === messageID)
+			const part = message?.parts.find((p) => p.id === partID)
+			if (part && (part.type === "text" || part.type === "reasoning")) {
+				this.inFlightParts.resolvePart(part)
+			}
+		} catch (err) {
+			logError("Failed to resolve orphaned streaming part:", err)
+		}
+	}
 
 	async start(): Promise<number> {
 		if (this.ready && this.port) {
 			return this.port
 		}
 
-		if (this.port) {
-			log(`Checking if server is still running on port ${this.port}...`)
-			try {
-				const res = await fetch(`http://localhost:${this.port}/global/health`)
-				if (res.ok) {
-					log(`Server is still running on port ${this.port}`)
-					this.ready = true
-					return this.port
-				}
-			} catch {
-				log(`Server not responding on port ${this.port}, starting new server`)
-			}
-			this.port = null
+		// Tier 1: Adopt the server recorded in the lockfile. This is the path
+		// that survives an extension reload: the detached opencode process kept
+		// running and we reconnect to it instead of spawning a duplicate.
+		const lockfile = readServerLockfile()
+		if (lockfile && isPidAlive(lockfile.pid) && await healthcheckPort(lockfile.port)) {
+			log(`Adopting existing opencode server (pid ${lockfile.pid}, port ${lockfile.port}) from lockfile`)
+			this.port = lockfile.port
+			this.pid = lockfile.pid
+			this.ready = true
+			await this.connectSSE(this.port)
+			this.processRequestQueue()
+			return this.port
 		}
 
+		// Tier 2: The lockfile is missing or stale, but a server may still be
+		// running (e.g. the lockfile was deleted, or a previous host crashed
+		// without writing one). Scan for it and adopt if healthy.
+		const discovered = await discoverRunningServer()
+		if (discovered) {
+			log(`Adopting running opencode server (pid ${discovered.pid}, port ${discovered.port}) from process scan`)
+			this.port = discovered.port
+			this.pid = discovered.pid
+			this.ready = true
+			await this.connectSSE(this.port)
+			writeServerLockfile(this.port, this.pid)
+			this.processRequestQueue()
+			return this.port
+		}
+
+		// Tier 3: Spawn a fresh detached server that outlives the extension host.
 		this.port = randomInt(30000, 40000)
 		const port = this.port
 
@@ -106,23 +247,13 @@ export class OpencodeBackend {
 			log(`Spawning: ${this.opencodePath} serve --port ${port}`)
 
 			const proc = spawn(this.opencodePath, ["serve", "--port", port.toString()], {
-				stdio: ["ignore", "pipe", "pipe"],
-				detached: false,
+				stdio: "ignore",
+				detached: true,
 			})
+			proc.unref()
 
 			this.process = proc
-
-			let stderrBuffer = ""
-
-			proc.stdout?.on("data", (data: Buffer) => {
-				log(`[opencode stdout] ${data.toString().trim()}`)
-			})
-
-			proc.stderr?.on("data", (data: Buffer) => {
-				const str = data.toString()
-				stderrBuffer += str
-				log(`[opencode stderr] ${str.trim()}`)
-			})
+			this.pid = proc.pid ?? null
 
 			proc.on("error", (err: Error) => {
 				logError("Failed to spawn opencode serve", err)
@@ -133,7 +264,7 @@ export class OpencodeBackend {
 			proc.on("exit", (code: number | null) => {
 				log(`opencode serve exited with code ${code}`)
 				if (!this.ready) {
-					logError(`opencode exited before ready (code: ${code})`, new Error(stderrBuffer || "Unknown error"))
+					logError(`opencode exited before ready (code: ${code})`, new Error("opencode serve exited early"))
 					clearTimeout(timeout)
 					reject(new Error(`opencode exited with code ${code}`))
 				}
@@ -172,6 +303,9 @@ export class OpencodeBackend {
 				if (res.ok) {
 					log(`HTTP server ready on port ${port}!`)
 					this.ready = true
+					if (this.pid) {
+						writeServerLockfile(port, this.pid)
+					}
 					await this.connectSSE(port)
 					this.processRequestQueue()
 					clearTimeout(timeout)
@@ -224,6 +358,11 @@ export class OpencodeBackend {
 
 	private async connectSSE(port: number): Promise<void> {
 		log(`Connecting to SSE endpoint... (reconnect delay: ${this.reconnectDelay}ms)`)
+
+		// Deltas may have been missed while disconnected; mark all tracked parts
+		// so their content is displayed with a missing-content marker. A no-op on
+		// the initial connect since the tracker is empty.
+		this.inFlightParts.markAllMissing()
 
 		try {
 			this.abortController = new AbortController()
@@ -337,6 +476,13 @@ export class OpencodeBackend {
 					return
 				}
 
+				// Track in-flight text/reasoning parts for every session, whether or
+				// not a panel is subscribed. The tracker evicts the entry itself once
+				// the part has an end time.
+				if (part.type === "text" || part.type === "reasoning") {
+					this.inFlightParts.upsertPart(part)
+				}
+
 				const callback = this.onOperationCallbacks.get(sessionId)
 				if (!callback) {
 					return
@@ -366,32 +512,46 @@ export class OpencodeBackend {
 			case "message.part.delta": {
 				const { sessionID, messageID, partID, field, delta } = event.properties
 
-				// Check if this is an assistant message
+				// Deltas originate only from the assistant message processor, so an
+				// unknown role (e.g. right after an extension host restart) must not
+				// drop them. Only drop deltas for messages known not to be assistant.
 				const role = this.messageRoles.get(messageID)
-				if (role !== "assistant") {
+				if (role !== undefined && role !== "assistant") {
 					return
 				}
+
+				if (field !== "text") {
+					return
+				}
+
+				// Accumulate for every session so a later session switch can catch
+				// up; the server never persists this text mid-stream.
+				this.inFlightParts.applyDelta(sessionID, messageID, partID, delta)
 
 				const callback = this.onOperationCallbacks.get(sessionID)
 				if (!callback) {
 					return
 				}
 
-				const existingOp = this.activeOperations.get(partID)
-				// Only text and thinking operations have content that can be incrementally updated
-				if (existingOp && field === "text" && (existingOp.type === "thinking" || existingOp.type === "text")) {
-					const updatedOp = {
-						...existingOp,
-						content: (existingOp.content || "") + delta,
-					}
-					this.activeOperations.set(partID, updatedOp as Operation)
-					callback(updatedOp as Operation)
+				const tracked = this.inFlightParts.get(partID)
+				if (!tracked?.part) {
+					// Orphaned part: accumulating, but its type is not resolved yet.
+					// Emission resumes with the next delta after resolution, and part
+					// completion delivers the full text regardless.
+					return
+				}
+
+				const messageInfo = this.messageInfo.get(messageID) || null
+				const op = partToOperation({ ...tracked.part, text: inFlightPartDisplayText(tracked) }, messageInfo)
+				if (op) {
+					callback(op)
 				}
 				break
 			}
 
 			case "message.part.removed": {
 				const { sessionID, messageID, partID } = event.properties
+				this.inFlightParts.remove(partID)
 				const existingOp = this.activeOperations.get(partID)
 				if (existingOp) {
 					this.activeOperations.delete(partID)
@@ -413,9 +573,12 @@ export class OpencodeBackend {
 				for (const globalCallback of this.onGlobalSessionStatusCallbacks) {
 					globalCallback(sessionID, status)
 				}
-				if (status.type === "idle" && sessionID) {
-					// Mark all active (pending or running) operations for this session as complete
-					for (const [partId, op] of this.activeOperations.entries()) {
+			if (status.type === "idle" && sessionID) {
+				// The server is done with this session, so it now holds all part
+				// state; drop any tracked in-flight text for it.
+				this.inFlightParts.evictSession(sessionID)
+				// Mark all active (pending or running) operations for this session as complete
+				for (const [partId, op] of this.activeOperations.entries()) {
 						if (op.sessionId === sessionID && (op.status === "pending" || op.status === "running")) {
 							// Text operations (responses) stay expanded, thinking and tool operations collapse
 							const shouldCollapse = op.type === "thinking" || op.type === "tool"
@@ -579,6 +742,25 @@ export class OpencodeBackend {
 		}
 	}
 
+	/**
+	 * Operations for parts currently streaming in the given session, with the
+	 * text accumulated from delta events. The server only persists this text
+	 * when a part completes, so history loads see these parts as empty; callers
+	 * switching sessions should overlay these onto history-derived operations.
+	 */
+	getInFlightPartOperations(sessionID: string): Operation[] {
+		const operations: Operation[] = []
+		for (const tracked of this.inFlightParts.getForSession(sessionID)) {
+			if (!tracked.part) continue
+			const messageInfo = this.messageInfo.get(tracked.messageID) || null
+			const op = partToOperation({ ...tracked.part, text: inFlightPartDisplayText(tracked) }, messageInfo)
+			if (op) {
+				operations.push(op)
+			}
+		}
+		return operations
+	}
+
 	async getPendingQuestions(): Promise<QuestionRequest[]> {
 		if (!this.ready || !this.port) {
 			return this.queueRequest(() => this.getPendingQuestions())
@@ -716,12 +898,23 @@ export class OpencodeBackend {
 		if (this.process) {
 			this.process.kill()
 			this.process = null
+		} else if (this.pid) {
+			// Adopted server has no ChildProcess handle; signal by PID.
+			try {
+				process.kill(this.pid, "SIGTERM")
+			} catch {
+				// Process already gone
+			}
 		}
+		this.pid = null
+
+		removeServerLockfile()
 
 		this.ready = false
 		this.port = null
 		this.reconnectDelay = 1000
 		this.activeOperations.clear()
+		this.inFlightParts.clear()
 		this.onOperationCallbacks.clear()
 		this.onSessionStatusCallbacks.clear()
 		this.onGlobalSessionStatusCallbacks.clear()

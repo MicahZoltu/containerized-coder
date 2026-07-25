@@ -2008,9 +2008,9 @@ function notifyWaitingForInput(): void {
 }
 
 // Top-frame favicon reflects the current session's state at a glance:
-//   green ball = ready for user input (question tool awaiting, or permission prompt pending)
-//   red ball   = session is running (busy or retrying)
-//   restored   = idle
+//   yellow ball = waiting for user input (question tool awaiting, or permission prompt pending)
+//   red ball    = session is running (busy or retrying)
+//   green ball  = idle (doing no work)
 // The title is left untouched. The favicon always matches current state; it is
 // not toggled by tab focus/backgrounding.
 const FAVICON_READY_DATA_URI =
@@ -2022,6 +2022,17 @@ const FAVICON_READY_DATA_URI =
 			"</radialGradient></defs>" +
 			'<circle cx="16" cy="16" r="14" fill="url(#g)"/>' +
 			'<circle cx="16" cy="16" r="14" fill="none" stroke="#155724" stroke-width="1"/>' +
+			"</svg>",
+	)
+const FAVICON_AWAITING_INPUT_DATA_URI =
+	"data:image/svg+xml," +
+	encodeURIComponent(
+		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+			'<defs><radialGradient id="y" cx="35%" cy="30%" r="75%">' +
+			'<stop offset="0%" stop-color="#ffe080"/><stop offset="100%" stop-color="#e0a800"/>' +
+			"</radialGradient></defs>" +
+			'<circle cx="16" cy="16" r="14" fill="url(#y)"/>' +
+			'<circle cx="16" cy="16" r="14" fill="none" stroke="#a07800" stroke-width="1"/>' +
 			"</svg>",
 	)
 const FAVICON_RUNNING_DATA_URI =
@@ -2104,10 +2115,10 @@ function anyPermissionPromptPending(): boolean {
 
 function refreshFavicon(): void {
 	captureOriginalFavicon()
-	// Awaiting user input takes precedence: even if session status is "busy",
-	// the agent is blocked on the user, so it's the user's turn (green).
+	// Awaiting user input (question/permission) takes precedence: even if
+	// session status is "busy", the agent is blocked on the user.
 	if (anyOperationAwaitingInput() || anyPermissionPromptPending()) {
-		setFaviconHref(FAVICON_READY_DATA_URI)
+		setFaviconHref(FAVICON_AWAITING_INPUT_DATA_URI)
 	} else if (isSessionRunning()) {
 		setFaviconHref(FAVICON_RUNNING_DATA_URI)
 	} else {

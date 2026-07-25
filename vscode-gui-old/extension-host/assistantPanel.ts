@@ -4,7 +4,7 @@ import type { PermissionReply, Session } from "./types/backend"
 import { OperationStore, InMemoryOperationStore } from "./operationStore"
 import { backend } from "./opencodeBackend"
 import { log, logError } from "./logger"
-import { createStartOperation, createUserMessageOperation, partToOperation, createErrorOperation } from "./operationMapper"
+import { createStartOperation, createUserMessageOperation, createErrorOperation, messagesToOperations, mergeInFlightOperations } from "./operationMapper"
 import { DiffContentProvider } from "./diffProvider"
 import { PendingUserMessageQueue } from "./pendingUserMessage"
 
@@ -415,46 +415,15 @@ export class AssistantPanel {
 			// Convert messages to operations, hiding any messages that are part of a staged revert
 			const activeRevert = this.sessionReverts.get(sessionId)
 			const visibleMessages = activeRevert ? messages.filter((m) => m.info.id < activeRevert.messageID) : messages
-			const operations: Operation[] = []
-			for (const msg of visibleMessages) {
-				// Check if this is a user message
-				if (msg.info.role === "user") {
-					// Extract text content from text parts
-					const textParts = msg.parts.filter((p) => p.type === "text") as { text: string }[]
-					const content = textParts.map((p) => p.text).join("")
-					if (content) {
-						const userOp = createUserMessageOperation(
-							sessionId,
-							content,
-							msg.info.model,
-							msg.info.agent,
-							msg.info.time.created,
-							msg.info.id,
-						)
-						userOp.expanded = false
-						operations.push(userOp)
-						this.store.add(userOp)
-					}
-				} else {
-					// Process assistant message parts
-					for (const part of msg.parts) {
-						const op = partToOperation(part, msg.info)
-						if (op) {
-							// Collapse historic operations
-							op.expanded = false
-							operations.push(op)
-							this.store.add(op)
-						}
-					}
-
-					// Check if this assistant message has an error
-					if (msg.info.error) {
-						const errorOp = createErrorOperation(msg.info.error, sessionId, msg.info.id)
-						errorOp.expanded = true
-						operations.push(errorOp)
-						this.store.add(errorOp)
-					}
-				}
+			// Overlay in-flight streaming parts: the server only persists streamed
+			// text when a part completes, so pending text/thinking operations from
+			// history would otherwise stay empty until then.
+			const operations = mergeInFlightOperations(
+				messagesToOperations(sessionId, visibleMessages),
+				backend.getInFlightPartOperations(sessionId),
+			)
+			for (const op of operations) {
+				this.store.add(op)
 			}
 
 			// Send operations to webview
@@ -770,40 +739,12 @@ export class AssistantPanel {
 			}
 		}
 
-		const operations: Operation[] = []
-		for (const msg of visibleMessages) {
-			if (msg.info.role === "user") {
-				const textParts = msg.parts.filter((p) => p.type === "text") as { text: string }[]
-				const content = textParts.map((p) => p.text).join("")
-				if (content) {
-					const userOp = createUserMessageOperation(
-						sessionId,
-						content,
-						msg.info.model,
-						msg.info.agent,
-						msg.info.time.created,
-						msg.info.id,
-					)
-					userOp.expanded = false
-					operations.push(userOp)
-					this.store.add(userOp)
-				}
-			} else {
-				for (const part of msg.parts) {
-					const op = partToOperation(part, msg.info)
-					if (op) {
-						op.expanded = false
-						operations.push(op)
-						this.store.add(op)
-					}
-				}
-				if (msg.info.error) {
-					const errorOp = createErrorOperation(msg.info.error, sessionId, msg.info.id)
-					errorOp.expanded = true
-					operations.push(errorOp)
-					this.store.add(errorOp)
-				}
-			}
+		const operations = mergeInFlightOperations(
+			messagesToOperations(sessionId, visibleMessages),
+			backend.getInFlightPartOperations(sessionId),
+		)
+		for (const op of operations) {
+			this.store.add(op)
 		}
 
 		this.sendMessage({

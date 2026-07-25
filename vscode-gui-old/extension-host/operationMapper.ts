@@ -1,5 +1,6 @@
-import type { Part, MessageInfo } from "./types/backend"
+import type { Part, MessageInfo, TextPart } from "./types/backend"
 import type { Operation, ToolOperation } from "./types/operations"
+import { createErrorOperation, createUserMessageOperation } from "./operationFactory"
 import { log } from "./logger"
 export { createErrorOperation, createStartOperation, createUserMessageOperation } from "./operationFactory"
 
@@ -414,4 +415,72 @@ export function updateOperationFromPart(existing: Operation, part: Part): Operat
 			// For other types, just recreate
 			return partToOperation(part, null) || existing
 	}
+}
+
+/**
+ * Converts loaded session history into operations. Historic operations are
+ * collapsed; error operations stay expanded.
+ */
+export function messagesToOperations(
+	sessionId: string,
+	messages: { info: MessageInfo; parts: Part[] }[],
+): Operation[] {
+	const operations: Operation[] = []
+	for (const msg of messages) {
+		if (msg.info.role === "user") {
+			const textParts = msg.parts.filter((part): part is TextPart => part.type === "text")
+			const content = textParts.map((part) => part.text).join("")
+			if (content) {
+				const userOp = createUserMessageOperation(
+					sessionId,
+					content,
+					msg.info.model,
+					msg.info.agent,
+					msg.info.time.created,
+					msg.info.id,
+				)
+				userOp.expanded = false
+				operations.push(userOp)
+			}
+		} else {
+			for (const part of msg.parts) {
+				const op = partToOperation(part, msg.info)
+				if (op) {
+					op.expanded = false
+					operations.push(op)
+				}
+			}
+			if (msg.info.error) {
+				const errorOp = createErrorOperation(msg.info.error, sessionId, msg.info.id)
+				errorOp.expanded = true
+				operations.push(errorOp)
+			}
+		}
+	}
+	return operations
+}
+
+/**
+ * Overlays in-flight streaming parts onto history-derived operations. The
+ * server persists streamed text only when a part completes, so pending
+ * text/thinking operations from history are empty; the in-flight versions
+ * carry the accumulated text. Operations the server already completed are
+ * never replaced, and in-flight parts missing from the history snapshot
+ * (created while it was being fetched) are appended.
+ */
+export function mergeInFlightOperations(operations: Operation[], inFlightOps: Operation[]): Operation[] {
+	if (inFlightOps.length === 0) return operations
+	const merged = [...operations]
+	for (const inFlightOp of inFlightOps) {
+		const index = merged.findIndex((op) => op.id === inFlightOp.id)
+		if (index === -1) {
+			merged.push(inFlightOp)
+			continue
+		}
+		const existing = merged[index]
+		if (existing.status === "pending" || existing.status === "running") {
+			merged[index] = inFlightOp
+		}
+	}
+	return merged
 }

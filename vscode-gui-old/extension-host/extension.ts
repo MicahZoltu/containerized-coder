@@ -31,14 +31,11 @@ export function activate(context: vscode.ExtensionContext) {
 		await backend.start()
 	})
 	context.subscriptions.push(restartServer)
-
-	context.subscriptions.push({
-		dispose: () => {
-			backend.stop()
-		},
-	})
 }
 
 export function deactivate() {
-	backend.stop()
+	// Intentionally not stopping the opencode server here. It is spawned
+	// detached so it survives extension reloads, and a new host rediscovers it
+	// via the lockfile written in OpencodeBackend.start(). Use the "Restart
+	// OpenCode Server" command to explicitly stop and respawn the server.
 }
