@@ -3,7 +3,7 @@
 ###
 # Stage 1: Extension Builder
 ###
-FROM oven/bun:1.3.11@sha256:38919894db4e117a37f74e3dca503e84f24d97f19cabc5f499a289c2a5d0db7c AS extension-builder
+FROM oven/bun:1.3.14@sha256:50317d83cd5a5ae1d8b35b3379c69f57ce1a0dbf4def91f0965653d767851834 AS extension-builder
 
 WORKDIR /build
 
@@ -39,7 +39,7 @@ RUN bun run package
 ###
 # Stage 2: OpenCode Builder
 ###
-FROM oven/bun:1.3.11@sha256:38919894db4e117a37f74e3dca503e84f24d97f19cabc5f499a289c2a5d0db7c AS opencode-builder
+FROM oven/bun:1.3.14@sha256:50317d83cd5a5ae1d8b35b3379c69f57ce1a0dbf4def91f0965653d767851834 AS opencode-builder
 
 WORKDIR /build
 
@@ -60,15 +60,12 @@ RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked <<-EOF
 	rm -rf /var/lib/apt/lists/*
 EOF
 
-RUN git clone --depth 1 --branch v1.3.13 https://github.com/anomalyco/opencode.git .
+RUN git clone --depth 1 --branch v1.18.5 https://github.com/anomalyco/opencode.git .
 RUN git fetch --tags
-RUN test "$(git rev-parse HEAD)" = "6314f09c14fdd6a3ab8bedc4f7b7182647551d12"
+RUN test "$(git rev-parse HEAD)" = "e5cc278dec9294a627a7b05f47ce6a564408c1a2"
 
 # Apply patch: Add focusable={false} to Session component
-RUN sed -i '/scrollAcceleration={scrollAcceleration()}/a\              focusable={false}' /build/packages/opencode/src/cli/cmd/tui/routes/session/index.tsx
-
-# Fix broken build reproducibility
-RUN sed -i 's/ghostty-web#main/ghostty-web#4af877d52b523754f113b87084b69835b752fb2c/g' /build/packages/app/package.json
+RUN sed -i '/scrollAcceleration={scrollAcceleration()}/a\                focusable={false}' /build/packages/tui/src/routes/session/index.tsx
 
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --ignore-scripts --frozen-lockfile
 RUN cd packages/opencode && bun run build -- --single --skip-install

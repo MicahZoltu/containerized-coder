@@ -238,7 +238,10 @@ export class OpencodeBackend {
 		getOutputChannel().show()
 
 		return new Promise((resolve, reject) => {
+			let exited = false
+
 			const timeout = setTimeout(() => {
+				exited = true
 				logError("Timeout after 30 seconds waiting for opencode serve")
 				this.stop()
 				reject(new Error("Timeout waiting for opencode to start"))
@@ -257,12 +260,14 @@ export class OpencodeBackend {
 
 			proc.on("error", (err: Error) => {
 				logError("Failed to spawn opencode serve", err)
+				exited = true
 				clearTimeout(timeout)
 				reject(err)
 			})
 
 			proc.on("exit", (code: number | null) => {
 				log(`opencode serve exited with code ${code}`)
+				exited = true
 				if (!this.ready) {
 					logError(`opencode exited before ready (code: ${code})`, new Error("opencode serve exited early"))
 					clearTimeout(timeout)
@@ -271,23 +276,31 @@ export class OpencodeBackend {
 			})
 
 			log("Waiting for HTTP server...")
-			this.waitForServer(port, timeout, resolve, reject)
+			this.waitForServer(port, timeout, () => exited, resolve, reject)
 		})
 	}
 
 	private async waitForServer(
 		port: number,
 		timeout: NodeJS.Timeout,
+		hasExited: () => boolean,
 		resolve: (port: number) => void,
 		reject: (err: Error) => void,
 	): Promise<void> {
 		let tries = 50
 		let attempt = 0
+		let settled = false
 
 		const check = async () => {
+			if (settled || hasExited()) {
+				settled = true
+				return
+			}
+
 			attempt++
 
 			if (tries <= 0) {
+				settled = true
 				logError(`HTTP check failed after ${attempt} attempts`)
 				clearTimeout(timeout)
 				this.stop()
@@ -299,8 +312,14 @@ export class OpencodeBackend {
 
 			try {
 				log(`Checking http://localhost:${port}/global/health (attempt ${attempt})...`)
-				const res = await fetch(`http://localhost:${port}/global/health`)
+				// The server accepts TCP connections before its HTTP handler is
+				// ready and never answers those requests, so without a timeout a
+				// single stalled request would block this loop forever.
+				const res = await fetch(`http://localhost:${port}/global/health`, {
+					signal: AbortSignal.timeout(2000),
+				})
 				if (res.ok) {
+					settled = true
 					log(`HTTP server ready on port ${port}!`)
 					this.ready = true
 					if (this.pid) {
