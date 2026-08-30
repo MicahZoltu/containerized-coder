@@ -452,14 +452,25 @@ function startElapsedTimers(): void {
 	}, 100)
 }
 
+// While a text/thinking operation is streaming, its content is re-rendered on
+// every update flush and markdown parsing is O(n) in the accumulated content,
+// so streaming updates render as escaped plain text and the full markdown
+// render is deferred until the operation completes.
+function renderStreamableContent(op: TextOperation | ThinkingOperation): string {
+	if (op.status === "pending") {
+		return escapeHtml(op.content).replace(/\n/g, "<br>")
+	}
+	return renderMarkdownWithCodeBlocks(op.content)
+}
+
 // Render operation content based on type
 function renderContent(op: Operation): string {
 	switch (op.type) {
 		case "text":
-			return `<div class="text-content">${renderMarkdownWithCodeBlocks(op.content)}</div>`
+			return `<div class="text-content">${renderStreamableContent(op)}</div>`
 
 		case "thinking":
-			return `<div class="thinking-content">${renderMarkdownWithCodeBlocks(op.content)}</div>`
+			return `<div class="thinking-content">${renderStreamableContent(op)}</div>`
 
 		case "tool":
 			return renderToolContent(op)
@@ -1375,6 +1386,46 @@ async function updateOperationElement(el: HTMLElement, op: Operation, updates: P
 	}
 }
 
+// Streaming updates can arrive faster than full re-renders can complete, so
+// updateOperation rendering is coalesced: model updates are applied as they
+// arrive and DOM work is flushed at most once per animation frame, rendering
+// only the latest state for each operation.
+const pendingOperationRenders = new Map<string, Partial<Operation>>()
+let operationRenderScheduled = false
+
+function scheduleOperationRender(id: string, updates: Partial<Operation>): void {
+	const pending = pendingOperationRenders.get(id)
+	if (pending) {
+		Object.assign(pending, updates)
+	} else {
+		pendingOperationRenders.set(id, { ...updates })
+	}
+
+	if (operationRenderScheduled) return
+	operationRenderScheduled = true
+	requestAnimationFrame(flushPendingOperationRenders)
+}
+
+function flushPendingOperationRenders(): void {
+	operationRenderScheduled = false
+	const renders = Array.from(pendingOperationRenders)
+	pendingOperationRenders.clear()
+
+	for (const [id, updates] of renders) {
+		const op = operations.get(id)
+		if (!op) continue
+		// A missing element means the element is still being created by an
+		// in-flight addOperation, which renders from the live model and already
+		// includes these updates, so skipping it here loses nothing.
+		const el = document.querySelector(`[data-id="${id}"]`) as HTMLElement | null
+		if (!el) continue
+		void updateOperationElement(el, op, updates)
+	}
+
+	refreshFavicon()
+	scrollToBottom()
+}
+
 // Scroll to bottom if following
 function scrollToBottom(force = false): void {
 	if (isFollowing || force) {
@@ -2178,14 +2229,10 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 		Object.assign(existing, updates)
 		if (!wasAwaitingInput && isQuestionToolAwaitingInput(existing)) {
 			notifyWaitingForInput()
+			refreshFavicon()
 		}
-		refreshFavicon()
 
-		const el = document.querySelector(`[data-id="${id}"]`) as HTMLElement | null
-		if (el) {
-			await updateOperationElement(el, existing, updates)
-		}
-		scrollToBottom()
+		scheduleOperationRender(id, updates)
 		break
 	}
 
