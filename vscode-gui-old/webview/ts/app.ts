@@ -385,6 +385,24 @@ if (marked) {
 		gfm: true,
 		breaks: true,
 	})
+
+	// marked's built-in del tokenizer treats a single `~` as strikethrough.
+	// Override it to require `~~`, so lone tildes in prose stay plain text.
+	// Returning undefined (not false) prevents the built-in from running.
+	marked.use({
+		tokenizer: {
+			del(this: { lexer: { inlineTokens(text: string): unknown[] } }, src: string) {
+				const match = /^~~(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))~~(?=[^~]|$)/.exec(src)
+				if (!match) return undefined
+				return {
+					type: "del",
+					raw: match[0],
+					text: match[1],
+					tokens: this.lexer.inlineTokens(match[1]),
+				}
+			},
+		},
+	})
 }
 
 // Parse markdown-style content using marked
