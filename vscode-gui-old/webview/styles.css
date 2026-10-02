@@ -32,6 +32,7 @@ body {
 
 #top-bar {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	padding: 8px 16px;
 	border-bottom: 1px solid var(--border);
@@ -124,6 +125,22 @@ body {
 
 .session-item.status-retry {
 	background: rgba(255, 82, 82, 0.2);
+}
+
+.session-item.status-awaiting {
+	background: rgba(33, 150, 243, 0.2);
+	border-left: 3px solid rgba(33, 150, 243, 0.8);
+	flex-direction: column;
+	align-items: stretch;
+}
+
+.session-list-attention-header {
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--vscode-descriptionForeground);
+	padding: 4px 12px;
+	text-transform: uppercase;
+	letter-spacing: 0.5px;
 }
 
 .session-item.archived {
@@ -1285,6 +1302,7 @@ body {
 /* Parent Session Banner */
 #parent-session-banner {
 	display: none;
+	flex-basis: 100%;
 	align-items: center;
 	gap: 12px;
 	padding: 8px 16px;
@@ -1751,6 +1769,24 @@ body {
 	border-radius: 8px;
 	min-width: 16px;
 	text-align: center;
+}
+
+#attention-jump-btn {
+	position: relative;
+}
+
+.attention-jump-badge {
+	position: absolute;
+	top: 1px;
+	right: 1px;
+	background: var(--vscode-badge-background);
+	color: var(--vscode-badge-foreground);
+	font-size: 10px;
+	padding: 2px 5px;
+	border-radius: 8px;
+	min-width: 16px;
+	text-align: center;
+	pointer-events: none;
 }
 
 /* Permission Prompt Styles */

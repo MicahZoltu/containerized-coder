@@ -266,6 +266,13 @@ export interface OperationTypeConfig<T extends Operation = Operation> {
 import type { Provider, Session, QuestionAnswer, TodoItem, PermissionRequest, PermissionReply } from "./backend"
 import type { SessionTokens } from "../opencodeBackend"
 
+export interface AwaitingInputSession {
+	id: string
+	title: string
+	parentId: string | null
+	parentTitle: string | null
+}
+
 export type ExtToWebviewMsg =
 	| { panelId: string, type: "init", data: { todoSidebarVisible: boolean } }
 	| { panelId: string, type: "addOperation", data: Operation }
@@ -288,6 +295,7 @@ export type ExtToWebviewMsg =
 	| { panelId: string, type: "permissionRequest", data: PermissionRequest }
 	| { panelId: string, type: "setSessionUsage", data: { cost: number, tokens: SessionTokens } }
 	| { panelId: string, type: "setSessionRevert", data: { revert: { messageID: string, partID?: string, snapshot?: string, diff?: string } | null, revertedCount: number } }
+	| { panelId: string, type: "setAwaitingInputSessions", data: { sessions: AwaitingInputSession[] } }
 
 export type WebviewToExtMsg =
 	| { panelId: string, type: "init", data: {} }

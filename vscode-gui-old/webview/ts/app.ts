@@ -146,6 +146,13 @@ interface PermissionRequest {
 	}
 }
 
+interface AwaitingInputSession {
+	id: string
+	title: string
+	parentId: string | null
+	parentTitle: string | null
+}
+
 type PermissionReply = "once" | "always" | "reject"
 
 type SessionStatus =
@@ -197,6 +204,7 @@ interface ExtMessage {
 		| "permissionRequest"
 		| "setSessionUsage"
 		| "setSessionRevert"
+		| "setAwaitingInputSessions"
 	data: any
 }
 
@@ -287,6 +295,7 @@ let parentSessionId: string | null = null
 let parentSessionTitle: string | null = null
 let todos: TodoItem[] = []
 let todoSidebarVisible = false
+let awaitingInputSessions: AwaitingInputSession[] = []
 
 let currentSessionStatus: SessionStatus | null = null
 let notificationPermissionRequested = false
@@ -319,6 +328,26 @@ const todoToggleFixed = document.getElementById("todo-toggle-fixed") as HTMLButt
 const todoBadge = document.getElementById("todo-badge") as HTMLSpanElement
 const todoActiveCount = document.getElementById("todo-active-count") as HTMLSpanElement
 const sessionUsageLabel = document.getElementById("session-usage-label") as HTMLSpanElement
+
+// "Needs attention" section listing other sessions awaiting user input.
+const sessionListAttention = document.createElement("div")
+sessionListAttention.id = "session-list-attention"
+sessionListAttention.className = "session-list-section"
+sessionListAttention.style.display = "none"
+sessionDropdownMenu.insertBefore(sessionListAttention, sessionDropdownMenu.firstChild)
+
+// Cycles to the next session needing attention.
+const attentionJumpBtn = document.createElement("button")
+attentionJumpBtn.id = "attention-jump-btn"
+attentionJumpBtn.className = "topbar-icon-btn"
+attentionJumpBtn.title = "Jump to a session needing input"
+attentionJumpBtn.style.display = "none"
+attentionJumpBtn.textContent = "💬"
+const attentionJumpBadge = document.createElement("span")
+attentionJumpBadge.className = "attention-jump-badge"
+attentionJumpBadge.textContent = "0"
+attentionJumpBtn.appendChild(attentionJumpBadge)
+sessionSelector.insertBefore(attentionJumpBtn, renameSessionBtn)
 
 // Create parent session banner
 const parentBanner = document.createElement("div")
@@ -1790,6 +1819,86 @@ function createSessionItem(
 	return item
 }
 
+function createAwaitingSessionItem(session: AwaitingInputSession): HTMLElement {
+	const item = document.createElement("div")
+	item.className = "session-item status-awaiting"
+	item.dataset.sessionId = session.id
+
+	const sessionTitle = session.title || session.id.substring(0, 8)
+
+	const title = document.createElement("span")
+	title.className = "session-title"
+	title.textContent = session.parentTitle ? `${session.parentTitle} › ${sessionTitle}` : sessionTitle
+	item.appendChild(title)
+
+	item.addEventListener("click", () => {
+		closeDropdown()
+		if (session.id !== currentSessionId && panelId) {
+			vscode.postMessage({
+				panelId,
+				type: "selectSession",
+				data: { sessionId: session.id },
+			})
+		}
+	})
+
+	return item
+}
+
+function findNextAwaitingInputSession(): AwaitingInputSession | null {
+	const candidates = awaitingInputSessions.filter((session) => session.id !== currentSessionId)
+	if (candidates.length === 0) return null
+	const currentIndex = awaitingInputSessions.findIndex((session) => session.id === currentSessionId)
+	if (currentIndex === -1) return candidates[0]
+	for (let offset = 1; offset <= awaitingInputSessions.length; offset++) {
+		const candidate = awaitingInputSessions[(currentIndex + offset) % awaitingInputSessions.length]
+		if (candidate.id !== currentSessionId) return candidate
+	}
+	return candidates[0]
+}
+
+function updateAwaitingInputUi(): void {
+	const others = awaitingInputSessions.filter((session) => session.id !== currentSessionId)
+
+	if (others.length === 0) {
+		sessionListAttention.style.display = "none"
+		sessionListAttention.innerHTML = ""
+		attentionJumpBtn.style.display = "none"
+		return
+	}
+
+	sessionListAttention.style.display = "block"
+	sessionListAttention.innerHTML = ""
+
+	const header = document.createElement("div")
+	header.className = "session-list-attention-header"
+	header.textContent = "Needs attention"
+	sessionListAttention.appendChild(header)
+
+	for (const session of others) {
+		sessionListAttention.appendChild(createAwaitingSessionItem(session))
+	}
+
+	attentionJumpBadge.textContent = others.length.toString()
+	attentionJumpBtn.style.display = "flex"
+}
+
+attentionJumpBtn.addEventListener("click", (e) => {
+	e.stopPropagation()
+	if (!panelId) return
+	const nextSession = findNextAwaitingInputSession()
+	if (!nextSession) return
+	closeDropdown()
+	vscode.postMessage({
+		panelId,
+		type: "selectSession",
+		data: { sessionId: nextSession.id },
+	})
+})
+
+attentionJumpBtn.addEventListener("mouseenter", () => showTooltip("Jump to a session needing input", attentionJumpBtn, "top"))
+attentionJumpBtn.addEventListener("mouseleave", hideTooltip)
+
 newSessionBtn.addEventListener("click", () => {
 	if (panelId) {
 		vscode.postMessage({
@@ -2076,9 +2185,10 @@ function notifyWaitingForInput(): void {
 	}
 }
 
-// Top-frame favicon reflects the current session's state at a glance:
-//   yellow ball = waiting for user input (question tool awaiting, or permission prompt pending)
-//   red ball    = session is running (busy or retrying)
+// Top-frame favicon reflects session state at a glance:
+//   yellow ball = the current session is waiting for user input (question tool awaiting, or permission prompt pending)
+//   blue ball   = a different session is waiting for user input
+//   red ball    = the current session is running (busy or retrying)
 //   green ball  = idle (doing no work)
 // The title is left untouched. The favicon always matches current state; it is
 // not toggled by tab focus/backgrounding.
@@ -2113,6 +2223,17 @@ const FAVICON_RUNNING_DATA_URI =
 			"</radialGradient></defs>" +
 			'<circle cx="16" cy="16" r="14" fill="url(#r)"/>' +
 			'<circle cx="16" cy="16" r="14" fill="none" stroke="#8b1a1a" stroke-width="1"/>' +
+			"</svg>",
+	)
+const FAVICON_OTHERS_AWAITING_INPUT_DATA_URI =
+	"data:image/svg+xml," +
+	encodeURIComponent(
+		'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+			'<defs><radialGradient id="b" cx="35%" cy="30%" r="75%">' +
+			'<stop offset="0%" stop-color="#7bb0ff"/><stop offset="100%" stop-color="#1e5fd8"/>' +
+			"</radialGradient></defs>" +
+			'<circle cx="16" cy="16" r="14" fill="url(#b)"/>' +
+			'<circle cx="16" cy="16" r="14" fill="none" stroke="#123f8f" stroke-width="1"/>' +
 			"</svg>",
 	)
 
@@ -2185,9 +2306,17 @@ function anyPermissionPromptPending(): boolean {
 function refreshFavicon(): void {
 	captureOriginalFavicon()
 	// Awaiting user input (question/permission) takes precedence: even if
-	// session status is "busy", the agent is blocked on the user.
-	if (anyOperationAwaitingInput() || anyPermissionPromptPending()) {
+	// session status is "busy", the agent is blocked on the user. The current
+	// session shows yellow; a different session waiting on input shows blue.
+	const currentAwaiting =
+		anyOperationAwaitingInput()
+		|| anyPermissionPromptPending()
+		|| awaitingInputSessions.some((session) => session.id === currentSessionId)
+	const othersAwaiting = awaitingInputSessions.some((session) => session.id !== currentSessionId)
+	if (currentAwaiting) {
 		setFaviconHref(FAVICON_AWAITING_INPUT_DATA_URI)
+	} else if (othersAwaiting) {
+		setFaviconHref(FAVICON_OTHERS_AWAITING_INPUT_DATA_URI)
 	} else if (isSessionRunning()) {
 		setFaviconHref(FAVICON_RUNNING_DATA_URI)
 	} else {
@@ -2323,6 +2452,15 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 					sessionDropdownLabel.textContent = active[0].title || active[0].id.substring(0, 8)
 				}
 			}
+			updateAwaitingInputUi()
+			break
+		}
+
+		case "setAwaitingInputSessions": {
+			const { sessions } = msg.data as { sessions: AwaitingInputSession[] }
+			awaitingInputSessions = sessions
+			updateAwaitingInputUi()
+			refreshFavicon()
 			break
 		}
 
@@ -2361,6 +2499,7 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 		if (agent && (agent === "build" || agent === "plan" || agent === "docs")) {
 			setMode(agent)
 		}
+		updateAwaitingInputUi()
 		refreshFavicon()
 		break
 	}
@@ -2370,15 +2509,15 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 			parentSessionId = parentId
 			parentSessionTitle = parentTitle || null
 			if (parentId) {
-				// Viewing a sub-session: show parent banner, hide session selector
+				// Viewing a sub-session: show the parent banner but keep the session selector.
 				parentBanner.style.display = "flex"
-				sessionSelector.style.display = "none"
+				sessionSelector.style.display = "flex"
 				const titleEl = document.getElementById("parent-session-title")
 				if (titleEl && parentTitle) {
 					titleEl.textContent = parentTitle
 				}
 			} else {
-				// Viewing a root session: hide parent banner, show session selector
+				// Viewing a root session: hide the parent banner.
 				parentBanner.style.display = "none"
 				sessionSelector.style.display = "flex"
 			}

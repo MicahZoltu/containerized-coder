@@ -7,6 +7,7 @@ import { log, logError } from "./logger"
 import { createStartOperation, createUserMessageOperation, createErrorOperation, messagesToOperations, mergeInFlightOperations } from "./operationMapper"
 import { DiffContentProvider } from "./diffProvider"
 import { PendingUserMessageQueue } from "./pendingUserMessage"
+import { computeAwaitingInputSessionIds, buildAwaitingInputSessions, awaitingInputSignature } from "./awaitingInput"
 
 let panelCounter = 0
 
@@ -66,6 +67,10 @@ export class AssistantPanel {
 	private unsubscribeFromMessageInfo: (() => void) | null = null
 	private pendingUserMessages: PendingUserMessageQueue = new PendingUserMessageQueue()
 	private todoSidebarVisible: boolean
+	private awaitingInputPollTimer: NodeJS.Timeout | null = null
+	private lastAwaitingInputSignature = ""
+	private lastAwaitingInputError: string | null = null
+	private isRefreshingAwaitingInput = false
 
 	private cleanupSubscriptions(): void {
 		if (this.unsubscribeFromBackend) {
@@ -141,6 +146,52 @@ export class AssistantPanel {
 
 		// Initialize with sessions
 		this.loadSessionsList()
+		this.startAwaitingInputPolling()
+	}
+
+	private startAwaitingInputPolling(): void {
+		if (this.awaitingInputPollTimer) clearInterval(this.awaitingInputPollTimer)
+		void this.refreshAwaitingInputSessions()
+		this.awaitingInputPollTimer = setInterval(() => {
+			void this.refreshAwaitingInputSessions()
+		}, 1000)
+	}
+
+	private async refreshAwaitingInputSessions(): Promise<void> {
+		if (this.isDisposed || !backend.isReady()) return
+		if (this.isRefreshingAwaitingInput) return
+
+		this.isRefreshingAwaitingInput = true
+		try {
+			const [questions, permissions, sessions] = await Promise.all([
+				backend.getPendingQuestions(),
+				backend.getPendingPermissions(),
+				backend.listSessions(),
+			])
+
+			const sessionsById = new Map(sessions.map((session) => [session.id, session]))
+			const awaitingSessionIds = computeAwaitingInputSessionIds(questions, permissions)
+			const awaitingSessions = buildAwaitingInputSessions(awaitingSessionIds, sessionsById)
+			const signature = awaitingInputSignature(awaitingSessions)
+
+			this.lastAwaitingInputError = null
+
+			if (signature === this.lastAwaitingInputSignature) return
+
+			this.lastAwaitingInputSignature = signature
+			this.sendMessage({
+				panelId: this.panelId,
+				type: "setAwaitingInputSessions",
+				data: { sessions: awaitingSessions },
+			})
+		} catch (err) {
+			const errorMessage = err instanceof Error ? err.message : String(err)
+			if (errorMessage === this.lastAwaitingInputError) return
+			this.lastAwaitingInputError = errorMessage
+			logError("Failed to refresh awaiting input sessions:", err)
+		} finally {
+			this.isRefreshingAwaitingInput = false
+		}
 	}
 
 	private setupPanelEventHandlers(): void {
@@ -644,6 +695,7 @@ export class AssistantPanel {
 	private async handleAnswerQuestion(requestId: string, answers: string[][]): Promise<void> {
 		try {
 			await backend.replyQuestion(requestId, answers)
+			void this.refreshAwaitingInputSessions()
 		} catch (err) {
 			logError("Failed to answer question:", err)
 		}
@@ -653,6 +705,7 @@ export class AssistantPanel {
 		try {
 			log(`Rejecting question: ${requestId}`)
 			await backend.rejectQuestion(requestId)
+			void this.refreshAwaitingInputSessions()
 		} catch (err) {
 			logError("Failed to reject question:", err)
 		}
@@ -661,6 +714,7 @@ export class AssistantPanel {
 	private async handleReplyPermission(requestID: string, reply: PermissionReply, message?: string): Promise<void> {
 		try {
 			await backend.replyPermission(requestID, reply, message)
+			void this.refreshAwaitingInputSessions()
 		} catch (err) {
 			logError("Failed to reply to permission:", err)
 		}
@@ -1416,6 +1470,11 @@ export class AssistantPanel {
 		if (this.isDisposed) return
 
 		this.isDisposed = true
+
+		if (this.awaitingInputPollTimer) {
+			clearInterval(this.awaitingInputPollTimer)
+			this.awaitingInputPollTimer = null
+		}
 
 		if (this.unsubscribeFromBackend) {
 			this.unsubscribeFromBackend()
