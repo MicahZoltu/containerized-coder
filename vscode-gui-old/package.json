@@ -39,10 +39,10 @@
     ]
   },
   "scripts": {
-	"typecheck": "bun --bun tsc --noEmit",
+    "typecheck": "bun --bun tsc --noEmit && cd webview/ts && bun --bun tsc --noEmit -p tsconfig.test.json",
     "build": "tsc && cd webview/ts && tsc",
     "watch": "tsc --watch",
-    "test": "bun test ./**/*.test.ts",
+    "test": "bun test ./extension-host ./webview/ts",
     "package": "bun run build && bun run script/package.ts"
   },
   "dependencies": {

@@ -61,10 +61,11 @@ extension-host/
   opencodeBackend.ts   # CLI spawning + HTTP
   types/
     operations.ts      # TypeScript interfaces
-  operationStore.test.ts  # Unit tests (Node.js built-in)
+  operationStore.test.ts  # Unit tests (bun test)
 
 webview/
-  app.js              # ~200 lines vanilla JS
+  ts/app.ts           # View source (TypeScript)
+  js/app.js           # View build output (compiled from ts/app.ts)
   styles.css          # VSCode CSS variables
 
 package.json         # Zero runtime dependencies
@@ -73,7 +74,7 @@ package.json         # Zero runtime dependencies
 ## Testing
 
 ```bash
-npm run test  # Uses Node.js built-in test runner
+bun run test  # Runs the bun test suites in extension-host and webview/ts
 ```
 
 Tests cover:
@@ -91,9 +92,10 @@ Tests cover:
 ## Development
 
 ```bash
-npm run build    # Production build
-npm run watch    # Development build (watches files)
-npm run test     # Run unit tests
+bun run build     # Production build (extension-host -> output/, webview/ts -> webview/js/)
+bun run typecheck # Typecheck extension-host, webview, and the tests
+bun run watch     # Development build (watches extension-host)
+bun run test      # Run unit tests
 ```
 
 ## Implementation Notes

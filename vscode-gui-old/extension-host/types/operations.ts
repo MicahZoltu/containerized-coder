@@ -46,6 +46,7 @@ export interface ToolOperation extends OperationBase {
 	tool: string
 	callID: string
 	state: "pending" | "running" | "completed" | "error"
+	dismissed?: boolean
 	// Pending/Running fields
 	startTime?: number
 	// Completed fields
@@ -271,6 +272,8 @@ export interface AwaitingInputSession {
 	title: string
 	parentId: string | null
 	parentTitle: string | null
+	pendingQuestionCallIds: string[]
+	hasPendingPermission: boolean
 }
 
 export type ExtToWebviewMsg =
@@ -318,6 +321,7 @@ export type WebviewToExtMsg =
 	| { panelId: string, type: "renameSession", data: { sessionId: string, title: string } }
 	| { panelId: string, type: "requestRenameSession", data: { sessionId: string, currentTitle: string } }
 	| { panelId: string, type: "answerQuestion", data: { requestId: string, answers: QuestionAnswer[] } }
+	| { panelId: string, type: "dismissQuestion", data: { callId: string, sessionId: string | null } }
 	| { panelId: string, type: "rejectQuestion", data: { requestId: string } }
 	| { panelId: string, type: "getQuestionRequestId", data: { callID: string } }
 	| { panelId: string, type: "toggleTodoSidebar", data: { visible: boolean } }

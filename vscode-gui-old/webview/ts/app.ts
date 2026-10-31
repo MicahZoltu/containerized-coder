@@ -6,6 +6,12 @@ import {
 	showConnectionError,
 } from "./modelSelector.js"
 import { showTooltip, hideTooltip } from "./tooltip.js"
+import {
+	excludeDismissedAwaitingSessions,
+	isAwaitingQuestionOperation,
+	selectFaviconState,
+	type FaviconState,
+} from "./sessionState.js"
 
 // Type definitions for operations
 interface OperationBase {
@@ -17,6 +23,7 @@ interface OperationBase {
 	status: "pending" | "running" | "complete" | "error"
 	content?: string
 	agent?: string
+	sessionId?: string
 }
 
 interface TextOperation extends OperationBase {
@@ -152,6 +159,8 @@ interface AwaitingInputSession {
 	title: string
 	parentId: string | null
 	parentTitle: string | null
+	pendingQuestionCallIds: string[]
+	hasPendingPermission: boolean
 }
 
 type PermissionReply = "once" | "always" | "reject"
@@ -179,6 +188,8 @@ type Operation =
 	| StartOperation
 	| StepStartOperation
 	| StepFinishOperation
+
+type OperationStatus = OperationBase["status"]
 
 // Message types from extension
 interface ExtMessage {
@@ -255,6 +266,7 @@ interface WebviewMessage {
 		| "renameSession"
 		| "requestRenameSession"
 		| "answerQuestion"
+		| "dismissQuestion"
 		| "rejectQuestion"
 		| "getQuestionRequestId"
 		| "toggleTodoSidebar"
@@ -268,6 +280,11 @@ interface WebviewMessage {
 type AgentMode = "build" | "plan" | "docs"
 
 type BellState = "off" | "background" | "always"
+
+interface PersistedWebviewState {
+	bellState?: BellState
+	dismissedQuestionCallIds?: string[]
+}
 
 const BELL_STATES: BellState[] = ["off", "background", "always"]
 
@@ -296,7 +313,9 @@ let parentSessionId: string | null = null
 let parentSessionTitle: string | null = null
 let todos: TodoItem[] = []
 let todoSidebarVisible = false
+let serverAwaitingInputSessions: AwaitingInputSession[] = []
 let awaitingInputSessions: AwaitingInputSession[] = []
+const dismissedQuestionCallIds = new Set<string>()
 
 let currentSessionStatus: SessionStatus | null = null
 let notificationPermissionRequested = false
@@ -578,6 +597,8 @@ function renderContent(op: Operation): string {
 function renderToolContent(op: ToolOperation): string {
 	const header = renderToolHeader(op)
 
+	if (op.tool === "question" && op.dismissed) return renderQuestionToolDismissed(op)
+
 	switch (op.state) {
 		case "pending":
 			return `<div class="tool-pending">${header}<span class="spinner"></span> Waiting...</div>`
@@ -588,7 +609,6 @@ function renderToolContent(op: ToolOperation): string {
 			return renderRunningTool(op, header)
 		case "completed":
 			if (op.tool === "question") {
-				if (op.dismissed) return renderQuestionToolDismissed(op)
 				return renderQuestionToolCompleted(op)
 			}
 			return renderCompletedTool(op, header)
@@ -1093,17 +1113,29 @@ function setupQuestionToolEventListeners(el: HTMLElement, op: ToolOperation): vo
 		}
 	})
 
+	const questionRequestIdTimeoutMilliseconds = 5000
+
+	// The reply names the request id only while the backend still lists the question, so a reply that never arrives has to settle the promise and drop its listener instead of blocking the caller forever.
 	async function fetchRequestId(callID: string): Promise<string | null> {
 		if (!panelId) return null
 		const currentPanelId = panelId
 		return new Promise((resolve) => {
-			const handler = (event: MessageEvent) => {
+			function settle(requestId: string | null) {
+				clearTimeout(timeoutId)
+				window.removeEventListener("message", handler)
+				resolve(requestId)
+			}
+			function handler(event: MessageEvent) {
 				const msg = event.data
+				if (!msg || msg.panelId !== currentPanelId) return
 				if (msg.type === "questionRequestId" && msg.data.callID === callID) {
-					window.removeEventListener("message", handler)
-					resolve(msg.data.requestId)
+					settle(msg.data.requestId)
 				}
 			}
+			const timeoutId = setTimeout(() => {
+				console.warn("Timed out waiting for the request id of question", callID)
+				settle(null)
+			}, questionRequestIdTimeoutMilliseconds)
 			window.addEventListener("message", handler)
 			vscode.postMessage({
 				panelId: currentPanelId,
@@ -1113,19 +1145,24 @@ function setupQuestionToolEventListeners(el: HTMLElement, op: ToolOperation): vo
 		})
 	}
 
-	el.querySelector(".question-dismiss-btn")?.addEventListener("click", async (e) => {
-		e.stopPropagation()
-		if (!panelId || !callID) return
-
+	async function rejectQuestionOnceRequestIdIsKnown(callID: string): Promise<void> {
 		const requestId = await fetchRequestId(callID)
-		if (!requestId) return
+		if (!requestId || !panelId) return
+		vscode.postMessage({ panelId, type: "rejectQuestion", data: { requestId } })
+	}
 
+	el.querySelector(".question-dismiss-btn")?.addEventListener("click", (e) => {
+		e.stopPropagation()
+		if (!panelId) return
+
+		dismissQuestionOperation(el)
+		if (!callID) return
 		vscode.postMessage({
 			panelId,
-			type: "rejectQuestion",
-			data: { requestId },
+			type: "dismissQuestion",
+			data: { callId: callID, sessionId: op.sessionId ?? null },
 		})
-		dismissQuestionOperation(el)
+		void rejectQuestionOnceRequestIdIsKnown(callID)
 	})
 
 	el.querySelector(".question-submit-btn")?.addEventListener("click", async (e) => {
@@ -1369,6 +1406,16 @@ function addToolActionListeners(el: HTMLElement, op: Operation): void {
 	})
 }
 
+function applyOperationStatus(el: HTMLElement, status: OperationStatus): void {
+	el.classList.remove("pending", "complete", "error")
+	el.classList.add(status)
+
+	const statusBadge = el.querySelector(".op-status")
+	if (!statusBadge) return
+	statusBadge.className = `op-status ${status}`
+	statusBadge.textContent = status
+}
+
 // Update existing operation element
 async function updateOperationElement(el: HTMLElement, op: Operation, updates: Partial<Operation>): Promise<void> {
 	const mergedOp = { ...op, ...updates } as Operation
@@ -1420,15 +1467,10 @@ async function updateOperationElement(el: HTMLElement, op: Operation, updates: P
 		el.classList.toggle("expanded", updates.expanded)
 	}
 
+	// The live operation carries the status the element must show: a dismissed
+	// question stays resolved even when a late update still reports it running.
 	if (updates.status !== undefined) {
-		el.classList.remove("pending", "complete", "error")
-		el.classList.add(updates.status)
-
-		const statusBadge = el.querySelector(".op-status")
-		if (statusBadge) {
-			statusBadge.className = `op-status ${updates.status}`
-			statusBadge.textContent = updates.status
-		}
+		applyOperationStatus(el, op.status)
 	}
 
 	if (updates.title !== undefined) {
@@ -2152,9 +2194,21 @@ function isPanelBackgrounded(): boolean {
 	return !topDocument.hasFocus()
 }
 
+function readPersistedState(): PersistedWebviewState {
+	return vscode.getState<PersistedWebviewState>() ?? {}
+}
+
+function persistState(state: PersistedWebviewState): void {
+	vscode.setState({ ...readPersistedState(), ...state })
+}
+
+function readPersistedStringList(value: unknown): string[] {
+	if (!Array.isArray(value)) return []
+	return value.filter((entry): entry is string => typeof entry === "string")
+}
+
 function loadBellState(): void {
-	const saved = vscode.getState<{ bellState?: BellState }>()
-	const savedState = saved?.bellState
+	const savedState = readPersistedState().bellState
 	if (savedState && BELL_STATES.includes(savedState)) {
 		bellState = savedState
 	}
@@ -2162,7 +2216,18 @@ function loadBellState(): void {
 }
 
 function saveBellState(): void {
-	vscode.setState({ bellState })
+	persistState({ bellState })
+}
+
+function loadDismissedQuestions(): void {
+	for (const callId of readPersistedStringList(readPersistedState().dismissedQuestionCallIds)) {
+		dismissedQuestionCallIds.add(callId)
+	}
+	recomputeAwaitingInputSessions()
+}
+
+function persistDismissedQuestions(): void {
+	persistState({ dismissedQuestionCallIds: [...dismissedQuestionCallIds] })
 }
 
 function updateBellButton(): void {
@@ -2191,37 +2256,53 @@ function notifySessionFinished(): void {
 	}
 }
 
-function isQuestionToolAwaitingInput(op: Operation): boolean {
-	if (op.type !== "tool" || op.tool !== "question") return false
-	if (op.dismissed) return false
-	if (op.state !== "running") return false
-	return op.status !== "complete" && op.status !== "error"
-}
-
-function removeAwaitingInputSession(sessionId: string | null): void {
-	if (!sessionId) return
-	const remainingSessions = awaitingInputSessions.filter((session) => session.id !== sessionId)
-	if (remainingSessions.length === awaitingInputSessions.length) return
-	awaitingInputSessions = remainingSessions
+function recomputeAwaitingInputSessions(): void {
+	awaitingInputSessions = excludeDismissedAwaitingSessions(serverAwaitingInputSessions, dismissedQuestionCallIds)
 	updateAwaitingInputUi()
 }
 
 // The extension cannot always move the underlying tool part out of "running"
-// after a rejection, so the dismissed question is resolved locally: it stays
+// after a rejection, so a dismissed question is resolved locally: it stays
 // visible in the panel but stops counting as awaiting input everywhere.
+function applyDismissedQuestionState(operation: ToolOperation): void {
+	operation.dismissed = true
+	operation.state = "completed"
+	operation.status = "complete"
+}
+
+// Dismissal has to outlive the operation objects themselves: the extension
+// rebuilds them from server history, which never knows about the dismissal.
+// The record is keyed by the question tool call, so a session the user dismissed
+// reappears as awaiting input as soon as it asks a different question.
+function rememberDismissedQuestion(operation: ToolOperation): void {
+	if (dismissedQuestionCallIds.has(operation.callID)) return
+	dismissedQuestionCallIds.add(operation.callID)
+	persistDismissedQuestions()
+}
+
+// A dismissed question comes back from server history as still running, and the
+// extension stamps the dismissals it persisted, so both are normalized to the
+// resolved state the panel already shows.
+function applyStickyDismissedState(operation: Operation): void {
+	if (operation.type !== "tool" || operation.tool !== "question") return
+	if (operation.dismissed) rememberDismissedQuestion(operation)
+	if (!dismissedQuestionCallIds.has(operation.callID)) return
+	applyDismissedQuestionState(operation)
+}
+
 function dismissQuestionOperation(operationElement: HTMLElement): void {
 	const operationId = operationElement.dataset.id
 	if (!operationId) return
 	const operation = operations.get(operationId)
 	if (!operation || operation.type !== "tool") return
-	operation.dismissed = true
-	operation.state = "completed"
-	operation.status = "complete"
+	applyDismissedQuestionState(operation)
+	rememberDismissedQuestion(operation)
 	const contentElement = operationElement.querySelector(".op-content")
 	if (contentElement) {
 		contentElement.innerHTML = renderContent(operation)
 	}
-	removeAwaitingInputSession(currentSessionId)
+	applyOperationStatus(operationElement, operation.status)
+	recomputeAwaitingInputSessions()
 	refreshFavicon()
 }
 
@@ -2345,7 +2426,7 @@ function isSessionRunning(): boolean {
 
 function anyOperationAwaitingInput(): boolean {
 	for (const op of operations.values()) {
-		if (isQuestionToolAwaitingInput(op)) return true
+		if (isAwaitingQuestionOperation(op)) return true
 	}
 	return false
 }
@@ -2354,25 +2435,27 @@ function anyPermissionPromptPending(): boolean {
 	return document.querySelector(".permission-prompt") !== null
 }
 
+const FAVICON_HREF_BY_STATE: Record<FaviconState, string> = {
+	"awaiting-input": FAVICON_AWAITING_INPUT_DATA_URI,
+	"other-session-awaiting-input": FAVICON_OTHERS_AWAITING_INPUT_DATA_URI,
+	running: FAVICON_RUNNING_DATA_URI,
+	ready: FAVICON_READY_DATA_URI,
+}
+
 function refreshFavicon(): void {
 	captureOriginalFavicon()
 	// Awaiting user input (question/permission) takes precedence: even if
 	// session status is "busy", the agent is blocked on the user. The current
 	// session shows yellow; a different session waiting on input shows blue.
-	const currentAwaiting =
-		anyOperationAwaitingInput()
-		|| anyPermissionPromptPending()
-		|| awaitingInputSessions.some((session) => session.id === currentSessionId)
-	const othersAwaiting = awaitingInputSessions.some((session) => session.id !== currentSessionId)
-	if (currentAwaiting) {
-		setFaviconHref(FAVICON_AWAITING_INPUT_DATA_URI)
-	} else if (othersAwaiting) {
-		setFaviconHref(FAVICON_OTHERS_AWAITING_INPUT_DATA_URI)
-	} else if (isSessionRunning()) {
-		setFaviconHref(FAVICON_RUNNING_DATA_URI)
-	} else {
-		setFaviconHref(FAVICON_READY_DATA_URI)
-	}
+	const faviconState = selectFaviconState({
+		currentSessionAwaitingInput:
+			anyOperationAwaitingInput()
+			|| anyPermissionPromptPending()
+			|| awaitingInputSessions.some((session) => session.id === currentSessionId),
+		otherSessionAwaitingInput: awaitingInputSessions.some((session) => session.id !== currentSessionId),
+		currentSessionRunning: isSessionRunning(),
+	})
+	setFaviconHref(FAVICON_HREF_BY_STATE[faviconState])
 }
 
 function restoreFavicon(): void {
@@ -2388,6 +2471,7 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 	switch (msg.type) {
 		case "addOperation": {
 			const op = msg.data as Operation
+			applyStickyDismissedState(op)
 			operations.set(op.id, op)
 
 			// Handle step boundaries
@@ -2409,7 +2493,7 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 				}
 			}
 
-		if (isQuestionToolAwaitingInput(op)) {
+		if (isAwaitingQuestionOperation(op)) {
 			notifyWaitingForInput()
 		}
 		refreshFavicon()
@@ -2418,20 +2502,21 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 		break
 	}
 
-	case "updateOperation": {
-		const { id, updates } = msg.data as { id: string; updates: Partial<Operation> }
-		const existing = operations.get(id)
-		if (!existing) break
+		case "updateOperation": {
+			const { id, updates } = msg.data as { id: string; updates: Partial<Operation> }
+			const existing = operations.get(id)
+			if (!existing) break
 
-		const wasAwaitingInput = isQuestionToolAwaitingInput(existing)
-		Object.assign(existing, updates)
-		if (!wasAwaitingInput && isQuestionToolAwaitingInput(existing)) {
-			notifyWaitingForInput()
-		}
-		refreshFavicon()
+			const wasAwaitingInput = isAwaitingQuestionOperation(existing)
+			Object.assign(existing, updates)
+			applyStickyDismissedState(existing)
+			if (!wasAwaitingInput && isAwaitingQuestionOperation(existing)) {
+				notifyWaitingForInput()
+			}
+			refreshFavicon()
 
-		scheduleOperationRender(id, updates)
-		break
+			scheduleOperationRender(id, updates)
+			break
 	}
 
 	case "removeOperation": {
@@ -2509,8 +2594,8 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 
 		case "setAwaitingInputSessions": {
 			const { sessions } = msg.data as { sessions: AwaitingInputSession[] }
-			awaitingInputSessions = sessions
-			updateAwaitingInputUi()
+			serverAwaitingInputSessions = sessions
+			recomputeAwaitingInputSessions()
 			refreshFavicon()
 			break
 		}
@@ -2531,14 +2616,14 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 				}
 			}
 
-		if (sessionId === currentSessionId) {
-			const wasRunning = currentSessionStatus?.type === "busy" || currentSessionStatus?.type === "retry"
-			if (wasRunning && status.type === "idle") {
-				notifySessionFinished()
+			if (sessionId === currentSessionId) {
+				const wasRunning = currentSessionStatus?.type === "busy" || currentSessionStatus?.type === "retry"
+				if (wasRunning && status.type === "idle") {
+					notifySessionFinished()
+				}
+				currentSessionStatus = status
+				refreshFavicon()
 			}
-			currentSessionStatus = status
-			refreshFavicon()
-		}
 		break
 	}
 
@@ -2584,6 +2669,7 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 			// Populate the operations map synchronously before any async rendering
 			// so that refreshFavicon()/isSessionRunning() see the full set.
 			for (const op of ops) {
+				applyStickyDismissedState(op)
 				operations.set(op.id, op)
 			}
 
@@ -2603,10 +2689,10 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 					}
 				}
 			}
-		scrollToBottom(true)
-		refreshFavicon()
-		break
-	}
+			scrollToBottom(true)
+			refreshFavicon()
+			break
+		}
 
 	case "setTodos": {
 			const { todos: newTodos } = msg.data as { todos: TodoItem[] }
@@ -2659,6 +2745,7 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 	startElapsedTimers()
 	initModelSelector(panelIdValue, vscode)
 	loadBellState()
+	loadDismissedQuestions()
 	refreshFavicon()
 	window.addEventListener("pagehide", restoreFavicon, { passive: true })
 	window.addEventListener("beforeunload", restoreFavicon, { passive: true })

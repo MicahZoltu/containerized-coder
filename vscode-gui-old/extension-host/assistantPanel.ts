@@ -1,15 +1,18 @@
 import * as vscode from "vscode"
 import { Operation, ExtToWebviewMsg, WebviewToExtMsg, StepFinishOperation } from "./types/operations"
-import type { PermissionReply, Session } from "./types/backend"
+import type { PermissionReply, QuestionRequest, Session } from "./types/backend"
 import { OperationStore, InMemoryOperationStore } from "./operationStore"
 import { backend } from "./opencodeBackend"
 import { log, logError } from "./logger"
 import { createStartOperation, createUserMessageOperation, createErrorOperation, messagesToOperations, mergeInFlightOperations } from "./operationMapper"
 import { DiffContentProvider } from "./diffProvider"
 import { PendingUserMessageQueue } from "./pendingUserMessage"
-import { computeAwaitingInputSessionIds, buildAwaitingInputSessions, awaitingInputSignature } from "./awaitingInput"
+import { computeAwaitingInputReasons, buildAwaitingInputSessions, awaitingInputSignature, excludeDismissedQuestions, dismissedQuestionCallIds, dismissedQuestionSessionIdsNeedingHistory, pruneDismissedQuestionIdentities, readDismissedQuestionIdentities, recordDismissedQuestionIdentity, stampDismissedQuestionState, stampDismissedQuestionStates } from "./awaitingInput"
+import type { DismissedQuestionIdentity, SessionHistory } from "./awaitingInput"
 
 let panelCounter = 0
+
+const dismissedQuestionsStorageKey = "opencode-dismissed-questions"
 
 interface PanelSession {
 	panelId: string
@@ -71,6 +74,8 @@ export class AssistantPanel {
 	private lastAwaitingInputSignature = ""
 	private lastAwaitingInputError: string | null = null
 	private isRefreshingAwaitingInput = false
+	private dismissedQuestionIdentities: DismissedQuestionIdentity[] = []
+	private dismissedQuestionCallIdSet: Set<string> = new Set()
 
 	private cleanupSubscriptions(): void {
 		if (this.unsubscribeFromBackend) {
@@ -127,6 +132,8 @@ export class AssistantPanel {
 		this.panelId = `panel-${++panelCounter}`
 		this.store = new InMemoryOperationStore()
 		this.todoSidebarVisible = context.globalState.get<boolean>("opencode-todo-sidebar-visible") ?? false
+		this.dismissedQuestionIdentities = readDismissedQuestionIdentities(context.workspaceState.get(dismissedQuestionsStorageKey))
+		this.dismissedQuestionCallIdSet = dismissedQuestionCallIds(this.dismissedQuestionIdentities)
 
 		this.panel = vscode.window.createWebviewPanel(
 			AssistantPanel.viewType,
@@ -170,8 +177,10 @@ export class AssistantPanel {
 			])
 
 			const sessionsById = new Map(sessions.map((session) => [session.id, session]))
-			const awaitingSessionIds = computeAwaitingInputSessionIds(questions, permissions)
-			const awaitingSessions = buildAwaitingInputSessions(awaitingSessionIds, sessionsById)
+			await this.pruneStaleDismissedQuestionIdentities(questions)
+			const visibleQuestions = excludeDismissedQuestions(questions, this.dismissedQuestionIdentities)
+			const awaitingInputReasons = computeAwaitingInputReasons(visibleQuestions, permissions)
+			const awaitingSessions = buildAwaitingInputSessions(awaitingInputReasons, sessionsById)
 			const signature = awaitingInputSignature(awaitingSessions)
 
 			this.lastAwaitingInputError = null
@@ -192,6 +201,37 @@ export class AssistantPanel {
 		} finally {
 			this.isRefreshingAwaitingInput = false
 		}
+	}
+
+	// A rejected question leaves the pending list long before its session history stops reporting the call as running, so the history decides when a dismissal is no longer needed.
+	private async pruneStaleDismissedQuestionIdentities(pendingQuestions: QuestionRequest[]): Promise<void> {
+		if (this.dismissedQuestionIdentities.length === 0) return
+		const sessionHistories = await this.loadDismissedQuestionSessionHistories(pendingQuestions)
+		const survivingIdentities = pruneDismissedQuestionIdentities(this.dismissedQuestionIdentities, pendingQuestions, sessionHistories)
+		if (survivingIdentities.length === this.dismissedQuestionIdentities.length) return
+		this.setDismissedQuestionIdentities(survivingIdentities)
+	}
+
+	private async loadDismissedQuestionSessionHistories(pendingQuestions: QuestionRequest[]): Promise<Map<string, SessionHistory>> {
+		const sessionHistories = new Map<string, SessionHistory>()
+		for (const sessionId of dismissedQuestionSessionIdsNeedingHistory(this.dismissedQuestionIdentities, pendingQuestions)) {
+			try {
+				sessionHistories.set(sessionId, await backend.loadSessionHistory(sessionId))
+			} catch (err) {
+				logError("Failed to load a session history while pruning dismissed questions:", err)
+			}
+		}
+		return sessionHistories
+	}
+
+	private setDismissedQuestionIdentities(identities: DismissedQuestionIdentity[]): void {
+		this.dismissedQuestionIdentities = identities
+		this.dismissedQuestionCallIdSet = dismissedQuestionCallIds(identities)
+		void this.context.workspaceState.update(dismissedQuestionsStorageKey, identities)
+	}
+
+	private recordDismissedQuestion(identity: DismissedQuestionIdentity): void {
+		this.setDismissedQuestionIdentities(recordDismissedQuestionIdentity(this.dismissedQuestionIdentities, identity))
 	}
 
 	private setupPanelEventHandlers(): void {
@@ -236,6 +276,9 @@ export class AssistantPanel {
 					case "init":
 						this.isReady = true
 						this.flushMessageQueue()
+						// A reloaded webview starts with no awaiting-input list, so the last signature must not suppress the resend.
+						this.lastAwaitingInputSignature = ""
+						void this.refreshAwaitingInputSessions()
 						// Send initial state including sidebar visibility
 						this.sendMessage({
 							panelId: this.panelId,
@@ -329,16 +372,23 @@ export class AssistantPanel {
 						await this.handleAnswerQuestion(message.data.requestId, message.data.answers)
 						break
 
+					case "dismissQuestion":
+						this.recordDismissedQuestion({ requestId: null, callId: message.data.callId, sessionId: message.data.sessionId })
+						await this.refreshAwaitingInputSessions()
+						break
+
 					case "rejectQuestion":
 						await this.handleRejectQuestion(message.data.requestId)
 						break
 
 					case "getQuestionRequestId": {
-						const pendingQuestions = await backend.getPendingQuestions()
-						const callToRequestId = new Map(
-							pendingQuestions.filter((q) => q.tool?.callID).map((q) => [q.tool!.callID, q.id]),
-						)
-						const requestId = callToRequestId.get(message.data.callID) ?? null
+						let requestId: string | null = null
+						try {
+							const pendingQuestions = await backend.getPendingQuestions()
+							requestId = pendingQuestions.find((question) => question.tool?.callID === message.data.callID)?.id ?? null
+						} catch (err) {
+							logError("Failed to resolve question request id:", err)
+						}
 						this.sendMessage({
 							panelId: this.panelId,
 							type: "questionRequestId",
@@ -469,9 +519,12 @@ export class AssistantPanel {
 			// Overlay in-flight streaming parts: the server only persists streamed
 			// text when a part completes, so pending text/thinking operations from
 			// history would otherwise stay empty until then.
-			const operations = mergeInFlightOperations(
-				messagesToOperations(sessionId, visibleMessages),
-				backend.getInFlightPartOperations(sessionId),
+			const operations = stampDismissedQuestionStates(
+				mergeInFlightOperations(
+					messagesToOperations(sessionId, visibleMessages),
+					backend.getInFlightPartOperations(sessionId),
+				),
+				this.dismissedQuestionCallIdSet,
 			)
 			for (const op of operations) {
 				this.store.add(op)
@@ -702,13 +755,33 @@ export class AssistantPanel {
 	}
 
 	private async handleRejectQuestion(requestId: string): Promise<void> {
+		await this.recordDismissedQuestionRequest(requestId)
 		try {
 			log(`Rejecting question: ${requestId}`)
 			await backend.rejectQuestion(requestId)
-			void this.refreshAwaitingInputSessions()
 		} catch (err) {
 			logError("Failed to reject question:", err)
 		}
+		void this.refreshAwaitingInputSessions()
+	}
+
+	private async recordDismissedQuestionRequest(requestId: string): Promise<void> {
+		let callId: string | null = null
+		let sessionId: string | null = null
+		try {
+			const pendingQuestions = await backend.getPendingQuestions()
+			const question = pendingQuestions.find((candidate) => candidate.id === requestId)
+			callId = question?.tool?.callID ?? null
+			sessionId = question?.sessionID ?? null
+		} catch (err) {
+			logError("Failed to look up the dismissed question:", err)
+		}
+		if (callId) {
+			this.recordDismissedQuestion({ requestId, callId, sessionId })
+			return
+		}
+		const knownIdentity = this.dismissedQuestionIdentities.find((identity) => identity.requestId === requestId)
+		if (knownIdentity) this.recordDismissedQuestion({ ...knownIdentity, requestId })
 	}
 
 	private async handleReplyPermission(requestID: string, reply: PermissionReply, message?: string): Promise<void> {
@@ -793,9 +866,12 @@ export class AssistantPanel {
 			}
 		}
 
-		const operations = mergeInFlightOperations(
-			messagesToOperations(sessionId, visibleMessages),
-			backend.getInFlightPartOperations(sessionId),
+		const operations = stampDismissedQuestionStates(
+			mergeInFlightOperations(
+				messagesToOperations(sessionId, visibleMessages),
+				backend.getInFlightPartOperations(sessionId),
+			),
+			this.dismissedQuestionCallIdSet,
 		)
 		for (const op of operations) {
 			this.store.add(op)
@@ -1050,11 +1126,12 @@ export class AssistantPanel {
 	}
 
 	public addOperation(op: Operation): void {
-		this.store.add(op)
+		const operation = stampDismissedQuestionState(op, this.dismissedQuestionCallIdSet)
+		this.store.add(operation)
 		this.sendMessage({
 			panelId: this.panelId,
 			type: "addOperation",
-			data: op,
+			data: operation,
 		})
 	}
 
@@ -1064,10 +1141,14 @@ export class AssistantPanel {
 
 		this.store.update(id, updates)
 
+		// A dismissed question keeps its resolved state, so the stamped operation is sent whole rather than merged into partial updates.
+		const stored = this.store.get(id) ?? existing
+		const stamped = stampDismissedQuestionState(stored, this.dismissedQuestionCallIdSet)
+		const updatesToSend: Partial<Operation> = stamped === stored ? updates : stamped
 		this.sendMessage({
 			panelId: this.panelId,
 			type: "updateOperation",
-			data: { id, updates },
+			data: { id, updates: updatesToSend },
 		})
 	}
 
