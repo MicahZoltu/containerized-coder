@@ -36,6 +36,7 @@ interface ToolOperation extends OperationBase {
 	tool: string
 	callID: string
 	state: "pending" | "running" | "completed" | "error"
+	dismissed?: boolean
 	startTime?: number
 	endTime?: number
 	output?: string
@@ -587,6 +588,7 @@ function renderToolContent(op: ToolOperation): string {
 			return renderRunningTool(op, header)
 		case "completed":
 			if (op.tool === "question") {
+				if (op.dismissed) return renderQuestionToolDismissed(op)
 				return renderQuestionToolCompleted(op)
 			}
 			return renderCompletedTool(op, header)
@@ -950,6 +952,24 @@ function renderQuestionToolCompleted(op: ToolOperation): string {
 	return html
 }
 
+function renderQuestionToolDismissed(op: ToolOperation): string {
+	const questions = op.input?.questions as QuestionInfo[] | undefined
+
+	if (!questions) return '<div class="tool-completed">Question dismissed</div>'
+
+	let html = `<div class="question-container question-completed">`
+
+	questions.forEach((q) => {
+		html += `<div class="question-panel">`
+		html += `<div class="question-text">${escapeHtml(q.question)}</div>`
+		html += `</div>`
+	})
+
+	html += `<div class="question-answers"><span class="answer-label">Dismissed</span></div>`
+	html += `</div>`
+	return html
+}
+
 function setupQuestionToolEventListeners(el: HTMLElement, op: ToolOperation): void {
 	const questions = op.input?.questions as QuestionInfo[] | undefined
 	if (!questions) return
@@ -1105,6 +1125,7 @@ function setupQuestionToolEventListeners(el: HTMLElement, op: ToolOperation): vo
 			type: "rejectQuestion",
 			data: { requestId },
 		})
+		dismissQuestionOperation(el)
 	})
 
 	el.querySelector(".question-submit-btn")?.addEventListener("click", async (e) => {
@@ -2171,7 +2192,37 @@ function notifySessionFinished(): void {
 }
 
 function isQuestionToolAwaitingInput(op: Operation): boolean {
-	return op.type === "tool" && op.tool === "question" && op.state === "running"
+	if (op.type !== "tool" || op.tool !== "question") return false
+	if (op.dismissed) return false
+	if (op.state !== "running") return false
+	return op.status !== "complete" && op.status !== "error"
+}
+
+function removeAwaitingInputSession(sessionId: string | null): void {
+	if (!sessionId) return
+	const remainingSessions = awaitingInputSessions.filter((session) => session.id !== sessionId)
+	if (remainingSessions.length === awaitingInputSessions.length) return
+	awaitingInputSessions = remainingSessions
+	updateAwaitingInputUi()
+}
+
+// The extension cannot always move the underlying tool part out of "running"
+// after a rejection, so the dismissed question is resolved locally: it stays
+// visible in the panel but stops counting as awaiting input everywhere.
+function dismissQuestionOperation(operationElement: HTMLElement): void {
+	const operationId = operationElement.dataset.id
+	if (!operationId) return
+	const operation = operations.get(operationId)
+	if (!operation || operation.type !== "tool") return
+	operation.dismissed = true
+	operation.state = "completed"
+	operation.status = "complete"
+	const contentElement = operationElement.querySelector(".op-content")
+	if (contentElement) {
+		contentElement.innerHTML = renderContent(operation)
+	}
+	removeAwaitingInputSession(currentSessionId)
+	refreshFavicon()
 }
 
 function notifyWaitingForInput(): void {
@@ -2376,8 +2427,8 @@ window.addEventListener("message", async (e: MessageEvent<ExtMessage>) => {
 		Object.assign(existing, updates)
 		if (!wasAwaitingInput && isQuestionToolAwaitingInput(existing)) {
 			notifyWaitingForInput()
-			refreshFavicon()
 		}
+		refreshFavicon()
 
 		scheduleOperationRender(id, updates)
 		break
