@@ -207,3 +207,23 @@ RUN <<-EOF
 	sudo sh /tmp/rust-std-stage/install.sh --prefix=/usr/local
 	rm -rf /tmp/rust-std-stage /tmp/rust-std-windows-gnu.tar.xz
 EOF
+
+RUN <<-EOF
+	# install rust-analyzer extension
+	set -e
+	curl -fsSL -o /tmp/rust-analyzer.vsix "https://open-vsx.org/api/rust-lang/rust-analyzer/0.4.3166/file/rust-lang.rust-analyzer-0.4.3166.vsix"
+	echo "05a60e6f91ad850818cb719a62da0f6179d9648e3e22fa8165f0e9626955573d  /tmp/rust-analyzer.vsix" | sha256sum -c -
+	/usr/bin/code-server --install-extension /tmp/rust-analyzer.vsix
+	rm -f /tmp/rust-analyzer.vsix
+EOF
+
+RUN <<-'EOF'
+	# Configure code-server to use the system-wide rust-analyzer binary.
+	set -e
+	settings=/home/coder/.local/share/code-server/User/settings.json
+	jq --tab '. + {
+		"rust-analyzer.server.path": "/usr/local/bin/rust-analyzer"
+	}' "$settings" > /tmp/settings.json
+	sudo install -m 0644 /tmp/settings.json "$settings"
+	rm -f /tmp/settings.json
+EOF
