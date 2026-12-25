@@ -1,27 +1,40 @@
 # syntax=docker/dockerfile:1.4
 
 ###
+# Bun Snapshot Base
+###
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS bun-base
+# The snapshot's InRelease files are past Valid-Until by design, so this waiver disables apt's valid-until check.
+COPY <<-'EOF' /etc/apt/apt.conf.d/99snapshot
+	Acquire::Check-Valid-Until "false";
+EOF
+# The seds must select the snapshot; the assertions and the checksums below fail if they do not.
+RUN <<-'EOF'
+	# Point apt at the Debian snapshot and verify its InRelease digests.
+	set -eux
+	sed -i 's|^URIs:|# URIs:|' /etc/apt/sources.list.d/debian.sources
+	sed -i 's|^# http://snapshot|URIs: http://snapshot|' /etc/apt/sources.list.d/debian.sources
+	rm -f /etc/apt/sources.list
+	test -z "$(grep -riE '^[[:space:]]*(uris:|deb)' /etc/apt/sources.list.d/ | grep -vF '://snapshot.debian.org/')"
+	test -n "$(grep -rF 'URIs: http://snapshot.debian.org/' /etc/apt/sources.list.d/)"
+	rm -rf /var/lib/apt/lists/*
+	apt-get update
+	# Supply chain attack protection: Ensure apt-get update yields archive lists that match expected.  Protects all `apt-get install`s against supply chain attacks.
+	sha256sum -c <<-'SUMS'
+		6594343424d41a49919534585b630ece98cdacf3ce0eb9a9000b77a215401399  /var/lib/apt/lists/snapshot.debian.org_archive_debian-security_20261123T000000Z_dists_trixie-security_InRelease
+		076b8950d0c42ed99c37e0c689487eab8d4fc918bbe17a92995568ad2d357469  /var/lib/apt/lists/snapshot.debian.org_archive_debian_20261123T000000Z_dists_trixie-updates_InRelease
+		bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870  /var/lib/apt/lists/snapshot.debian.org_archive_debian_20261123T000000Z_dists_trixie_InRelease
+	SUMS
+EOF
+
+###
 # Stage 1: Extension Builder
 ###
-FROM oven/bun:1.3.14@sha256:50317d83cd5a5ae1d8b35b3379c69f57ce1a0dbf4def91f0965653d767851834 AS extension-builder
+FROM bun-base AS extension-builder
 
 WORKDIR /build
 
-RUN <<-EOF
-	# Enable Debian snapshot repository for reproducible builds
-	sed -i 's|^URIs:|# URIs:|' /etc/apt/sources.list.d/debian.sources
-	sed -i 's|^# http://snapshot|URIs: http://snapshot|' /etc/apt/sources.list.d/debian.sources
-	echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
-EOF
-
-RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked <<-EOF
-	# install dependencies
-	set -e
-	rm -f /var/cache/apt/archives/lock
-	apt-get update
-	apt-get install -y --no-install-recommends zip=3.0-15
-	rm -rf /var/lib/apt/lists/*
-EOF
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked apt-get install -y --no-install-recommends zip
 
 # Cache dependecy layer
 COPY vscode-gui-old/package.json vscode-gui-old/bun.lock ./
@@ -39,26 +52,11 @@ RUN bun run package
 ###
 # Stage 2: OpenCode Builder
 ###
-FROM oven/bun:1.3.14@sha256:50317d83cd5a5ae1d8b35b3379c69f57ce1a0dbf4def91f0965653d767851834 AS opencode-builder
+FROM bun-base AS opencode-builder
 
 WORKDIR /build
 
-RUN <<-EOF
-	# Enable Debian snapshot repository for reproducible builds
-	set -e
-	sed -i 's|^URIs:|# URIs:|' /etc/apt/sources.list.d/debian.sources
-	sed -i 's|^# http://snapshot|URIs: http://snapshot|' /etc/apt/sources.list.d/debian.sources
-	echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
-EOF
-
-RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked <<-EOF
-	# install dependencies
-	set -e
-	rm -f /var/cache/apt/archives/lock
-	apt-get update
-	apt-get install -y --no-install-recommends git=1:2.47.3-0+deb13u1 ca-certificates=20250419
-	rm -rf /var/lib/apt/lists/*
-EOF
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked apt-get install -y --no-install-recommends git ca-certificates
 
 RUN git clone --depth 1 --branch v1.18.5 https://github.com/anomalyco/opencode.git .
 RUN git fetch --tags
@@ -66,6 +64,9 @@ RUN test "$(git rev-parse HEAD)" = "e5cc278dec9294a627a7b05f47ce6a564408c1a2"
 
 # Apply patch: Add focusable={false} to Session component
 RUN sed -i '/scrollAcceleration={scrollAcceleration()}/a\                focusable={false}' /build/packages/tui/src/routes/session/index.tsx
+
+# Bun 1.5 applies patches strictly; remove extra indentation from three context lines in the photon patch.
+RUN sed -i -e '277,279s/^ //' patches/@silvia-odwyer%2Fphoton-node@0.3.4.patch
 
 RUN --mount=type=cache,target=/root/.bun/install/cache bun install --ignore-scripts --frozen-lockfile
 RUN cd packages/opencode && bun run build -- --single --skip-install
@@ -89,14 +90,29 @@ EOF
 ###
 # Stage 3: Final Runtime Image
 ###
-FROM ghcr.io/coder/code-server:4.125.0-trixie@sha256:9a7848dd2627158e3873f88bd8743807a4168e4d580f26ec0cbc132a9d9ee78e AS base
-
-RUN <<-EOF
-	# Enable Debian snapshot repository for reproducible builds
-	set -e
+FROM ghcr.io/coder/code-server:4.151.0-trixie@sha256:b38b1610d4571f3d63ef45ee6382ec5737fc333224f3e2e5a10e53bcead028ea AS base
+# The snapshot's InRelease files are past Valid-Until by design, so this waiver disables apt's valid-until check.
+COPY <<-'EOF' /etc/apt/apt.conf.d/99snapshot
+	Acquire::Check-Valid-Until "false";
+EOF
+# The seds must select the snapshot; the assertions and the checksums below fail if they do not.
+RUN <<-'EOF'
+	# Point apt at the Debian snapshot and verify its InRelease digests.
+	set -eux
 	sudo sed -i 's|^URIs:|# URIs:|' /etc/apt/sources.list.d/debian.sources
 	sudo sed -i 's|^# http://snapshot|URIs: http://snapshot|' /etc/apt/sources.list.d/debian.sources
-	echo 'Acquire::Check-Valid-Until "false";' | sudo tee /etc/apt/apt.conf.d/99no-check-valid-until > /dev/null
+	# The code-server image installed newer security packages than its base layer snapshot, so use a matching snapshot.
+	sudo sed -i 's|/20261123T000000Z|/20261218T000000Z|g' /etc/apt/sources.list.d/debian.sources
+	sudo rm -f /etc/apt/sources.list
+	test -z "$(sudo grep -riE '^[[:space:]]*(uris:|deb)' /etc/apt/sources.list.d/ | grep -vF '://snapshot.debian.org/')"
+	test -n "$(sudo grep -rF 'URIs: http://snapshot.debian.org/' /etc/apt/sources.list.d/)"
+	sudo rm -rf /var/lib/apt/lists/*
+	sudo apt-get update
+	sudo sha256sum -c <<-'SUMS'
+		1b3de5bf429f8d0cb1408dfee43717c288725dcb1c28f223288f822ead80bd5f  /var/lib/apt/lists/snapshot.debian.org_archive_debian-security_20261218T000000Z_dists_trixie-security_InRelease
+		4d0ac917d1bc088ab2e6ed2cacb58b87aadb9f19352e3543f80fef76fefa115d  /var/lib/apt/lists/snapshot.debian.org_archive_debian_20261218T000000Z_dists_trixie-updates_InRelease
+		bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870  /var/lib/apt/lists/snapshot.debian.org_archive_debian_20261218T000000Z_dists_trixie_InRelease
+	SUMS
 EOF
 
 # Copy OpenCode binary to /usr/local/bin (on PATH, executable by all users)
@@ -147,20 +163,13 @@ ENTRYPOINT ["/usr/bin/code-server", "--disable-telemetry", "--disable-workspace-
 ###
 FROM base AS with-bun
 
-RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked <<-EOF
-	# install dependencies
-	set -e
-	sudo rm -f /var/cache/apt/archives/lock
-	sudo apt-get update
-	sudo apt-get install -y --no-install-recommends unzip=6.0-29
-	sudo rm -rf /var/lib/apt/lists/*
-EOF
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked sudo apt-get install -y --no-install-recommends unzip
 
 RUN <<-EOF
 	# install bun
 	set -e
-	curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v1.3.9/bun-linux-x64.zip"
-	echo "4680e80e44e32aa718560ceae85d22ecfbf2efb8f3641782e35e4b7efd65a1aa  /tmp/bun.zip" | sha256sum -c -
+	curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip"
+	echo "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  /tmp/bun.zip" | sha256sum -c -
 	unzip /tmp/bun.zip -d /tmp/bun-extract
 	sudo mv /tmp/bun-extract/bun-linux-x64/bun /usr/local/bin/bun
 	sudo chmod +x /usr/local/bin/bun
@@ -173,20 +182,13 @@ EOF
 ###
 FROM base AS with-rust
 
-RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked <<-EOF
-	# install dependencies
-	set -e
-	sudo rm -f /var/cache/apt/archives/lock
-	sudo apt-get update
-	sudo apt-get install -y --no-install-recommends xz-utils=5.8.1-1 gcc=4:14.2.0-1 libc6-dev=2.41-12+deb13u3 gcc-mingw-w64-x86-64-win32=14.2.0-19+27+b1
-	sudo rm -rf /var/lib/apt/lists/*
-EOF
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked sudo apt-get install -y --no-install-recommends xz-utils gcc libc6-dev gcc-mingw-w64-x86-64-win32
 
 RUN <<-EOF
 	# install rust
 	set -e
-	curl -fsSL -o /tmp/rust.tar.xz https://static.rust-lang.org/dist/rust-1.96.0-x86_64-unknown-linux-gnu.tar.xz
-	echo "c295047583a56238ea06b43f849f4b877fa12bfd4c7103f8d9a74c94c9c4e108  /tmp/rust.tar.xz" | sha256sum -c -
+	curl -fsSL -o /tmp/rust.tar.xz https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+	echo "cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea  /tmp/rust.tar.xz" | sha256sum -c -
 	mkdir -p /tmp/rust-stage
 	tar -xJf /tmp/rust.tar.xz -C /tmp/rust-stage --strip-components=1
 	sudo sh /tmp/rust-stage/install.sh --prefix=/usr/local --without=rust-docs,rust-docs-json-preview
@@ -196,8 +198,8 @@ EOF
 RUN <<-EOF
 	# install the rust standard library for the x86_64-pc-windows-gnu cross-compile target.
 	set -e
-	curl -fsSL -o /tmp/rust-std-windows-gnu.tar.xz https://static.rust-lang.org/dist/rust-std-1.96.0-x86_64-pc-windows-gnu.tar.xz
-	echo "4502f0fdac8151b874723acb771cc5dca9a33df9f12a40081947909058bb46dc  /tmp/rust-std-windows-gnu.tar.xz" | sha256sum -c -
+	curl -fsSL -o /tmp/rust-std-windows-gnu.tar.xz https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-pc-windows-gnu.tar.xz
+	echo "3a0f58898d137dd68c8cfc3533989914420d7f4135cde62fbefec2d9a83058d6  /tmp/rust-std-windows-gnu.tar.xz" | sha256sum -c -
 	mkdir -p /tmp/rust-std-stage
 	tar -xJf /tmp/rust-std-windows-gnu.tar.xz -C /tmp/rust-std-stage --strip-components=1
 	sudo sh /tmp/rust-std-stage/install.sh --prefix=/usr/local
