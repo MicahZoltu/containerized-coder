@@ -227,3 +227,55 @@ RUN <<-'EOF'
 	sudo install -m 0644 /tmp/settings.json "$settings"
 	rm -f /tmp/settings.json
 EOF
+
+
+###
+# Zig Version
+###
+FROM base AS with-zig
+
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked sudo apt-get install -y --no-install-recommends xz-utils
+
+RUN <<-EOF
+	# install zig
+	set -e
+	curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/zig.tar.xz "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+	echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  /tmp/zig.tar.xz" | sha256sum -c -
+	sudo mkdir -p /usr/local/zig
+	sudo tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1
+	sudo ln -s /usr/local/zig/zig /usr/local/bin/zig
+	rm -f /tmp/zig.tar.xz
+EOF
+
+RUN <<-EOF
+	# install zls
+	set -e
+	curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/zls.tar.xz "https://github.com/zigtools/zls/releases/download/0.17.1/zls-x86_64-linux.tar.xz"
+	echo "ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183  /tmp/zls.tar.xz" | sha256sum -c -
+	mkdir -p /tmp/zls-stage
+	tar -xJf /tmp/zls.tar.xz -C /tmp/zls-stage
+	sudo install -m 0755 /tmp/zls-stage/zls /usr/local/bin/zls
+	rm -rf /tmp/zls-stage /tmp/zls.tar.xz
+EOF
+
+RUN <<-EOF
+	# install zig extension
+	set -e
+	curl -fsSL -o /tmp/zig.vsix "https://open-vsx.org/api/ziglang/vscode-zig/0.7.1/file/ziglang.vscode-zig-0.7.1.vsix"
+	echo "8812de711a4a06484a7fd9ae73d1ed08f1b12657e25ba8963773aa36904d0493  /tmp/zig.vsix" | sha256sum -c -
+	/usr/bin/code-server --install-extension /tmp/zig.vsix
+	rm -f /tmp/zig.vsix
+EOF
+
+RUN <<-'EOF'
+	# Configure code-server to use the system-wide Zig and ZLS binaries.
+	set -e
+	settings=/home/coder/.local/share/code-server/User/settings.json
+	jq --tab '. + {
+		"zig.path": "/usr/local/bin/zig",
+		"zig.zls.enabled": "on",
+		"zig.zls.path": "/usr/local/bin/zls"
+	}' "$settings" > /tmp/settings.json
+	sudo install -m 0644 /tmp/settings.json "$settings"
+	rm -f /tmp/settings.json
+EOF
