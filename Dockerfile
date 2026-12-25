@@ -115,6 +115,8 @@ RUN <<-'EOF'
 	SUMS
 EOF
 
+RUN --mount=type=cache,target=/var/cache/apt/archives,sharing=locked sudo apt-get install -y --no-install-recommends jq
+
 # Copy OpenCode binary to /usr/local/bin (on PATH, executable by all users)
 COPY --from=opencode-builder /build/packages/opencode/dist/opencode-linux-x64/bin/opencode /usr/local/bin/opencode
 RUN sudo chmod +x /usr/local/bin/opencode
@@ -137,7 +139,7 @@ COPY <<-EOF /home/coder/.local/share/code-server/User/settings.json
 	"chat.disableAIFeatures": true,
 	"workbench.colorTheme": "Default Dark+",
 	"workbench.secondarySideBar.defaultVisibility": "hidden",
-	"workbench.startupEditor": "none",
+	"workbench.startupEditor": "none"
 }
 EOF
 ENV PORT=8080
